@@ -4,22 +4,40 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"sync"
+	"time"
 
 	"github.com/krau/ManyACG/internal/infra/config/runtimecfg"
 	"github.com/krau/ManyACG/internal/infra/source"
 	"github.com/krau/ManyACG/internal/model/dto"
 	"github.com/krau/ManyACG/internal/shared"
+	"github.com/krau/ManyACG/pkg/log"
 	"github.com/krau/ManyACG/pkg/strutil"
 
 	"github.com/imroc/req/v3"
+)
+
+const (
+	riskSessionTTL = 30 * time.Minute
+	wbiKeyTTL      = time.Hour
+	fetchAttempts  = 3
 )
 
 type Namer struct{}
 
 type Bilibili struct {
 	Namer
-	reqClient *req.Client
-	cfg       runtimecfg.SourceBilibiliConfig
+	reqClient    *req.Client
+	cfg          runtimecfg.SourceBilibiliConfig
+	apiBaseURL   string
+	retryDelay   time.Duration
+	riskMu       sync.Mutex
+	cookies      []*http.Cookie
+	cookiesAt    time.Time
+	wbiMu        sync.Mutex
+	wbiKey       string
+	wbiKeyExpire time.Time
 }
 
 func Init() {
@@ -27,14 +45,18 @@ func Init() {
 	if cfg.Disable {
 		return
 	}
-	client := req.C().SetCommonRetryCount(5).ImpersonateChrome()
+	// Cookies are managed explicitly so a refresh cannot leave a stale cookie
+	// in req's automatic jar.
+	client := req.C().SetCommonRetryCount(5).ImpersonateChrome().SetCookieJar(nil)
 	if runtimecfg.Get().Source.Proxy != "" {
 		client.SetProxyURL(runtimecfg.Get().Source.Proxy)
 	}
 	source.Register(shared.SourceTypeBilibili, func() source.ArtworkSource {
 		return &Bilibili{
-			cfg:       runtimecfg.Get().Source.Bilibili,
-			reqClient: client,
+			cfg:        runtimecfg.Get().Source.Bilibili,
+			reqClient:  client,
+			apiBaseURL: bilibiliAPIBaseURL,
+			retryDelay: 500 * time.Millisecond,
 		}
 	})
 }
@@ -44,29 +66,45 @@ func (b *Bilibili) GetArtworkInfo(ctx context.Context, sourceURL string) (*dto.F
 	if dynamicID == "" {
 		return nil, ErrInvalidURL
 	}
-	var err error
-	var desktopResp *BilibiliDesktopDynamicApiResp
-	desktopResp, err = b.reqDesktopDynamicApiResp(ctx, dynamicID)
-	if err == nil {
-		var artwork *dto.FetchedArtwork
-		artwork, err = desktopResp.ToArtwork()
-		if errors.Is(err, ErrInvalidURL) {
-			return nil, err
-		}
+
+	var lastErr error
+	for attempt := range fetchAttempts {
+		webResp, err := b.reqWebDynamicApiResp(ctx, dynamicID)
 		if err == nil {
-			return artwork, nil
+			artwork, err := webResp.ToArtwork()
+			if err == nil {
+				return artwork, nil
+			}
+			if errors.Is(err, ErrInvalidURL) || errors.Is(err, ErrInvalidArtwork) {
+				return nil, err
+			}
+			lastErr = err
+		} else {
+			lastErr = err
+		}
+
+		if !errors.Is(lastErr, ErrRiskControl) || attempt == fetchAttempts-1 {
+			break
+		}
+
+		b.invalidateWBIKey()
+		if attempt > 0 {
+			b.invalidateRiskSession()
+		}
+		log.Warn("bilibili detail request hit risk control, retrying",
+			"dynamic_id", dynamicID, "attempt", attempt+1)
+		timer := time.NewTimer(b.retryDelay * time.Duration(attempt+1))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
 		}
 	}
-	var webResp *BilibiliWebDynamicApiResp
-	webResp, err = b.reqWebDynamicApiResp(ctx, dynamicID)
-	if err == nil {
-		var artwork *dto.FetchedArtwork
-		artwork, err = webResp.ToArtwork()
-		if err == nil {
-			return artwork, nil
-		}
+	if lastErr == nil {
+		lastErr = ErrRequestFailed
 	}
-	return nil, err
+	return nil, fmt.Errorf("fetch bilibili dynamic %s: %w", dynamicID, lastErr)
 }
 
 func (Namer) MatchesSourceURL(text string) (string, bool) {

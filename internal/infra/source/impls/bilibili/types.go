@@ -1,14 +1,35 @@
 package bilibili
 
 import (
-	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/krau/ManyACG/internal/model/dto"
 	"github.com/krau/ManyACG/internal/shared"
 	"github.com/krau/ManyACG/pkg/strutil"
 )
+
+type bilibiliInt int64
+
+func (value *bilibiliInt) UnmarshalJSON(data []byte) error {
+	raw := strings.Trim(string(data), `"`)
+	if raw == "" || raw == "null" {
+		*value = 0
+		return nil
+	}
+	parsed, err := strconv.ParseInt(raw, 10, 64)
+	if err == nil {
+		*value = bilibiliInt(parsed)
+		return nil
+	}
+	asFloat, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return err
+	}
+	*value = bilibiliInt(asFloat)
+	return nil
+}
 
 type BilibiliWebDynamicApiResp struct {
 	Data    *BilibiliWebDynamicApiData `json:"data"`
@@ -31,26 +52,36 @@ type BilibiliWebDynamicApiItem struct {
 }
 
 type BilibiliWebDynamicApiModuleAuthor struct {
-	Name string `json:"name"`
-	Mid  int    `json:"mid"`
+	Name string      `json:"name"`
+	Mid  bilibiliInt `json:"mid"`
 }
 
 type BilibiliWebDynamicApiModuleDynamic struct {
-	Major *struct {
-		Opus *struct {
-			Summary *BilibiliWebDynamicApiSummary `json:"summary"`
-			Title   string                        `json:"title"`
-			Pics    []*BilibiliWebDynamicApiPic   `json:"pics"`
-		} `json:"opus"`
-		Type string `json:"type"`
-	} `json:"major"`
+	Major *BilibiliWebDynamicApiMajor `json:"major"`
+}
+
+type BilibiliWebDynamicApiMajor struct {
+	Opus *BilibiliWebDynamicApiOpus `json:"opus"`
+	Draw *BilibiliWebDynamicApiDraw `json:"draw"`
+	Type string                     `json:"type"`
+}
+
+type BilibiliWebDynamicApiOpus struct {
+	Summary *BilibiliWebDynamicApiSummary `json:"summary"`
+	Title   string                        `json:"title"`
+	Pics    []*BilibiliWebDynamicApiPic   `json:"pics"`
+}
+
+type BilibiliWebDynamicApiDraw struct {
+	Items []*BilibiliWebDynamicApiPic `json:"items"`
 }
 
 type BilibiliWebDynamicApiPic struct {
-	Url    string  `json:"url"`
-	Height int     `json:"height"`
-	Width  int     `json:"width"`
-	Size   float64 `json:"size"`
+	Url    string      `json:"url"`
+	Src    string      `json:"src"`
+	Height bilibiliInt `json:"height"`
+	Width  bilibiliInt `json:"width"`
+	Size   float64     `json:"size"`
 }
 
 type BilibiliWebDynamicApiSummary struct {
@@ -59,64 +90,86 @@ type BilibiliWebDynamicApiSummary struct {
 
 func (resp *BilibiliWebDynamicApiResp) ToArtwork() (*dto.FetchedArtwork, error) {
 	if resp.Code != 0 {
-		return nil, errors.New(resp.Message + " (code: " + fmt.Sprint(resp.Code) + ")")
+		return nil, apiResponseError(resp.Code, resp.Message)
 	}
-	if resp.Data == nil {
+	if resp.Data == nil || resp.Data.Item == nil {
 		return nil, ErrInvalidURL
 	}
-	data := resp.Data
-	if data.Item == nil {
+	item := resp.Data.Item
+	if item.IdStr == "" || item.Modules == nil || item.Modules.ModuleAuthor == nil || item.Modules.ModuleDynamic == nil {
 		return nil, ErrInvalidURL
 	}
-	item := data.Item
-	if item.Modules.ModuleAuthor == nil || item.Modules.ModuleDynamic == nil || item.Type != "DYNAMIC_TYPE_DRAW" {
-		return nil, ErrInvalidURL
-	}
-	dynamic := item.Modules.ModuleDynamic
 	author := item.Modules.ModuleAuthor
-	if dynamic.Major == nil || dynamic.Major.Opus == nil {
-		return nil, ErrInvalidURL
-	}
-	opus := dynamic.Major.Opus
-	if opus.Pics == nil || opus.Summary == nil {
+	dynamic := item.Modules.ModuleDynamic
+	if author.Name == "" || author.Mid == 0 || dynamic.Major == nil {
 		return nil, ErrInvalidURL
 	}
 
-	pics := opus.Pics
-	summary := opus.Summary
-	pictures := make([]*dto.FetchedPicture, 0, len(pics))
-	for i, pic := range pics {
-		pictures = append(pictures, &dto.FetchedPicture{
-			Index:     uint(i),
-			Original:  pic.Url,
-			Width:     uint(pic.Width),
-			Height:    uint(pic.Height),
-			Thumbnail: pic.Url + "@1024w_1024h.jpg",
-		})
+	var (
+		title       string
+		description string
+		pictures    []*dto.FetchedPicture
+	)
+	if opus := dynamic.Major.Opus; opus != nil {
+		title = opus.Title
+		if opus.Summary != nil {
+			description = opus.Summary.Text
+		}
+		pictures = webPictures(opus.Pics)
 	}
-	title := opus.Title
+	if len(pictures) == 0 && dynamic.Major.Draw != nil {
+		pictures = webPictures(dynamic.Major.Draw.Items)
+	}
+	if len(pictures) == 0 {
+		return nil, ErrInvalidURL
+	}
 	if title == "" {
 		title = "bilibili/" + item.IdStr
 	}
+
 	artwork := &dto.FetchedArtwork{
 		Title:       title,
-		Description: summary.Text,
+		Description: description,
 		SourceType:  shared.SourceTypeBilibili,
-		SourceURL:   "https://t.bilibili.com/" + item.IdStr,
+		SourceURL:   dynamicItemSource + item.IdStr,
 		R18:         false,
 		Artist: &dto.FetchedArtist{
 			Name:     author.Name,
 			Username: author.Name,
 			Type:     shared.SourceTypeBilibili,
-			UID:      strconv.Itoa(author.Mid),
+			UID:      strconv.Itoa(int(author.Mid)),
 		},
 		Pictures: pictures,
-		Tags:     strutil.ExtractTagsFromText(summary.Text),
+		Tags:     strutil.ExtractTagsFromText(description),
 	}
 	if err := checkArtworkField(artwork); err != nil {
-		return nil, ErrInvalidURL
+		return nil, err
 	}
 	return artwork, nil
+}
+
+func webPictures(items []*BilibiliWebDynamicApiPic) []*dto.FetchedPicture {
+	pictures := make([]*dto.FetchedPicture, 0, len(items))
+	for i, pic := range items {
+		if pic == nil {
+			continue
+		}
+		original := normalizeBilibiliImageURL(pic.Url)
+		if original == "" {
+			original = normalizeBilibiliImageURL(pic.Src)
+		}
+		if original == "" {
+			continue
+		}
+		pictures = append(pictures, &dto.FetchedPicture{
+			Index:     uint(i),
+			Original:  original,
+			Width:     uint(max(int(pic.Width), 0)),
+			Height:    uint(max(int(pic.Height), 0)),
+			Thumbnail: original + "@1024w_1024h.jpg",
+		})
+	}
+	return pictures
 }
 
 type BilibiliDesktopDynamicApiResp struct {
@@ -142,8 +195,8 @@ type BilibiliDesktopDynamicApiModule struct {
 
 type BilibiliDesktopDynamicApiAuthor struct {
 	User *struct {
-		Name string `json:"name"`
-		Mid  int    `json:"mid"`
+		Name string      `json:"name"`
+		Mid  bilibiliInt `json:"mid"`
 	} `json:"user"`
 }
 
@@ -175,25 +228,21 @@ type BilibiliDesktopDynamicApiDynamic struct {
 }
 
 type BilibiliDesktopDynamicApiDrawItem struct {
-	Src    string   `json:"src"`
-	Tags   []string `json:"tags"`
-	Height int      `json:"height"`
-	Width  int      `json:"width"`
-	Size   float64  `json:"size"`
+	Src    string      `json:"src"`
+	Tags   []string    `json:"tags"`
+	Height bilibiliInt `json:"height"`
+	Width  bilibiliInt `json:"width"`
+	Size   float64     `json:"size"`
 }
 
 func (resp *BilibiliDesktopDynamicApiResp) ToArtwork() (*dto.FetchedArtwork, error) {
 	if resp.Code != 0 {
-		return nil, errors.New(resp.Message + " (code: " + fmt.Sprint(resp.Code) + ")")
+		return nil, apiResponseError(resp.Code, resp.Message)
 	}
-	if resp.Data == nil {
+	if resp.Data == nil || resp.Data.Item == nil {
 		return nil, ErrInvalidURL
 	}
-	data := resp.Data
-	if data.Item == nil {
-		return nil, ErrInvalidURL
-	}
-	item := data.Item
+	item := resp.Data.Item
 	if item.Type != "DYNAMIC_TYPE_DRAW" {
 		return nil, ErrInvalidURL
 	}
@@ -205,7 +254,7 @@ func (resp *BilibiliDesktopDynamicApiResp) ToArtwork() (*dto.FetchedArtwork, err
 	artwork := &dto.FetchedArtwork{
 		SourceType: shared.SourceTypeBilibili,
 		Title:      "bilibili/" + item.IdStr,
-		SourceURL:  "https://t.bilibili.com/" + item.IdStr,
+		SourceURL:  dynamicItemSource + item.IdStr,
 	}
 	for _, module := range modules {
 		if module == nil {
@@ -224,7 +273,7 @@ func (resp *BilibiliDesktopDynamicApiResp) ToArtwork() (*dto.FetchedArtwork, err
 				Name:     author.Name,
 				Username: author.Name,
 				Type:     shared.SourceTypeBilibili,
-				UID:      strconv.Itoa(author.Mid),
+				UID:      strconv.Itoa(int(author.Mid)),
 			}
 		case "MODULE_TYPE_DESC":
 			if module.ModuleDesc == nil {
@@ -233,35 +282,46 @@ func (resp *BilibiliDesktopDynamicApiResp) ToArtwork() (*dto.FetchedArtwork, err
 			artwork.Description = module.ModuleDesc.Text
 			artwork.Tags = strutil.ExtractTagsFromText(module.ModuleDesc.Text)
 		case "MODULE_TYPE_DYNAMIC":
-			if module.ModuleDynamic == nil {
+			if module.ModuleDynamic == nil || module.ModuleDynamic.DynDraw == nil {
 				return nil, ErrInvalidURL
 			}
-			dynamic := module.ModuleDynamic
-			if dynamic.DynDraw == nil || len(dynamic.DynDraw.Items) == 0 {
-				return nil, ErrInvalidURL
-			}
-			pictures := make([]*dto.FetchedPicture, 0, len(dynamic.DynDraw.Items))
-			for i, item := range dynamic.DynDraw.Items {
-				if item.Src == "" {
-					return nil, ErrInvalidURL
+			draw := module.ModuleDynamic.DynDraw
+			pictures := make([]*dto.FetchedPicture, 0, len(draw.Items))
+			for i, pic := range draw.Items {
+				if pic == nil {
+					continue
+				}
+				original := normalizeBilibiliImageURL(pic.Src)
+				if original == "" {
+					continue
 				}
 				pictures = append(pictures, &dto.FetchedPicture{
 					Index:     uint(i),
-					Original:  item.Src,
-					Width:     uint(item.Width),
-					Height:    uint(item.Height),
-					Thumbnail: item.Src + "@1024w_1024h.jpg",
+					Original:  original,
+					Width:     uint(max(int(pic.Width), 0)),
+					Height:    uint(max(int(pic.Height), 0)),
+					Thumbnail: original + "@1024w_1024h.jpg",
 				})
 			}
 			artwork.Pictures = pictures
-		default:
-			continue
 		}
 	}
 	if err := checkArtworkField(artwork); err != nil {
-		return nil, ErrInvalidURL
+		return nil, err
 	}
 	return artwork, nil
+}
+
+func normalizeBilibiliImageURL(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	switch {
+	case strings.HasPrefix(rawURL, "//"):
+		return "https:" + rawURL
+	case strings.HasPrefix(rawURL, "http://"):
+		return "https://" + strings.TrimPrefix(rawURL, "http://")
+	default:
+		return rawURL
+	}
 }
 
 func checkArtworkField(artwork *dto.FetchedArtwork) error {
@@ -278,11 +338,9 @@ func checkArtworkField(artwork *dto.FetchedArtwork) error {
 		return fmt.Errorf("%w: %v", ErrInvalidArtwork, artwork.SourceURL)
 	}
 	for _, picture := range artwork.Pictures {
-		if picture.Original == "" || picture.Thumbnail == "" {
+		if picture == nil || picture.Original == "" || picture.Thumbnail == "" {
 			return fmt.Errorf("%w: %v", ErrInvalidArtwork, artwork.SourceURL)
 		}
 	}
 	return nil
 }
-
-var ErrInvalidArtwork = errors.New("invalid artwork")
