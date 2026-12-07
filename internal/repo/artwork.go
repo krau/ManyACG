@@ -21,6 +21,7 @@ type Artwork interface {
 	ReorderArtworkPicturesByID(ctx context.Context, id ouid.OUID) error
 	DeleteArtworkByID(ctx context.Context, id ouid.OUID) error
 	QueryArtworks(ctx context.Context, que query.ArtworksDB) ([]*entity.Artwork, error)
+	QuerySitemapArtworks(ctx context.Context, offset, limit int) ([]*entity.Artwork, error)
 	GetArtworksByIDs(ctx context.Context, ids []ouid.OUID) ([]*entity.Artwork, error)
 	GetArtworkSearchDocuments(ctx context.Context, ids []ouid.OUID) ([]*dto.ArtworkSearchDocument, error)
 	GetArtworkIDs(ctx context.Context, after ouid.OUID, limit int) ([]ouid.OUID, error)
@@ -134,6 +135,10 @@ func (a *ArtworkWithEvent) GetArtworkIDs(ctx context.Context, after ouid.OUID, l
 // QueryArtworks implements Artwork.
 func (a *ArtworkWithEvent) QueryArtworks(ctx context.Context, que query.ArtworksDB) ([]*entity.Artwork, error) {
 	return a.inner.QueryArtworks(ctx, que)
+}
+
+func (a *ArtworkWithEvent) QuerySitemapArtworks(ctx context.Context, offset, limit int) ([]*entity.Artwork, error) {
+	return a.inner.QuerySitemapArtworks(ctx, offset, limit)
 }
 
 // ReorderArtworkPicturesByID implements Artwork.
@@ -259,6 +264,10 @@ func (a *ArtworkWithRecorder) GetArtworkIDs(ctx context.Context, after ouid.OUID
 
 func (a *ArtworkWithRecorder) QueryArtworks(ctx context.Context, que query.ArtworksDB) ([]*entity.Artwork, error) {
 	return a.inner.QueryArtworks(ctx, que)
+}
+
+func (a *ArtworkWithRecorder) QuerySitemapArtworks(ctx context.Context, offset, limit int) ([]*entity.Artwork, error) {
+	return a.inner.QuerySitemapArtworks(ctx, offset, limit)
 }
 
 func (a *ArtworkWithRecorder) ReorderArtworkPicturesByID(ctx context.Context, id ouid.OUID) error {

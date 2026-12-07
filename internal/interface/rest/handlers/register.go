@@ -42,4 +42,10 @@ func Register(router fiber.Router, cfg runtimecfg.RestConfig, app runtimecfg.App
 
 	tagGroup := router.Group("/tag")
 	tagGroup.Get("/random", HandleGetRandomTags)
+	tagGroup.Get("/popular", GetHandlePopularTags(cfg))
+
+	sitemapGroup := router.Group("/sitemap")
+	sitemapGroup.Get("/summary", GetHandleSitemapSummary(cfg))
+	sitemapGroup.Get("/artworks", GetHandleSitemapArtworks(cfg))
+	sitemapGroup.Get("/artists", GetHandleSitemapArtists(cfg))
 }

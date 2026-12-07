@@ -276,6 +276,10 @@ func (s *Service) QueryArtworks(ctx context.Context, que query.ArtworksDB) ([]*e
 	return s.repos.Artwork().QueryArtworks(ctx, que)
 }
 
+func (s *Service) QuerySitemapArtworks(ctx context.Context, offset, limit int) ([]*entity.Artwork, error) {
+	return s.repos.Artwork().QuerySitemapArtworks(ctx, offset, limit)
+}
+
 type ArtworkQueryParams struct {
 	R18        int
 	ArtistID   string

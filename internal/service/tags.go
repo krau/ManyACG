@@ -9,8 +9,10 @@ import (
 	"github.com/duke-git/lancet/v2/slice"
 	"github.com/krau/ManyACG/internal/infra/config/runtimecfg"
 	"github.com/krau/ManyACG/internal/infra/tagging"
+	"github.com/krau/ManyACG/internal/model/dto"
 	"github.com/krau/ManyACG/internal/model/entity"
 	"github.com/krau/ManyACG/internal/repo"
+	"github.com/krau/ManyACG/internal/shared"
 	"github.com/krau/ManyACG/internal/shared/errs"
 	"github.com/unvgo/ouid"
 )
@@ -190,4 +192,12 @@ func (s *Service) ShouldTagNewArtwork() bool {
 
 func (s *Service) RandomTags(ctx context.Context, limit int) ([]*entity.Tag, error) {
 	return s.repos.Tag().RandomTags(ctx, limit)
+}
+
+func (s *Service) PopularTags(ctx context.Context, r18 shared.R18Type, minCount int, limit int) ([]*dto.PopularTag, error) {
+	return s.repos.Tag().PopularTags(ctx, r18, minCount, limit)
+}
+
+func (s *Service) CountPopularTags(ctx context.Context, r18 shared.R18Type, minCount int) (int64, error) {
+	return s.repos.Tag().CountPopularTags(ctx, r18, minCount)
 }

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/krau/ManyACG/internal/model/dto"
 	"github.com/krau/ManyACG/internal/model/entity"
+	"github.com/krau/ManyACG/internal/shared"
 	"github.com/unvgo/ouid"
 	"gorm.io/gorm"
 )
@@ -195,4 +197,50 @@ func (d *DB) RandomTags(ctx context.Context, limit int) ([]*entity.Tag, error) {
 		return nil, err
 	}
 	return tags, nil
+}
+
+func (d *DB) popularTagsBase(ctx context.Context, r18 shared.R18Type) *gorm.DB {
+	q := d.db.WithContext(ctx).
+		Table("tags t").
+		Joins("JOIN artwork_tags at ON at.tag_id = t.id").
+		Joins("JOIN artworks a ON a.id = at.artwork_id").
+		Where("EXISTS (SELECT 1 FROM pictures p WHERE p.artwork_id = a.id)")
+	if r18 != shared.R18TypeAll {
+		q = q.Where("a.r18 = ?", r18 == shared.R18TypeR18)
+	}
+	return q
+}
+
+func (d *DB) PopularTags(ctx context.Context, r18 shared.R18Type, minCount int, limit int) ([]*dto.PopularTag, error) {
+	if minCount < 1 {
+		minCount = 1
+	}
+	q := d.popularTagsBase(ctx, r18).
+		Select("t.id AS id, t.name AS name, COUNT(DISTINCT a.id) AS count").
+		Group("t.id, t.name").
+		Having("COUNT(DISTINCT a.id) >= ?", minCount).
+		Order("count DESC, t.name ASC")
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	var tags []*dto.PopularTag
+	if err := q.Scan(&tags).Error; err != nil {
+		return nil, err
+	}
+	return tags, nil
+}
+
+func (d *DB) CountPopularTags(ctx context.Context, r18 shared.R18Type, minCount int) (int64, error) {
+	if minCount < 1 {
+		minCount = 1
+	}
+	sub := d.popularTagsBase(ctx, r18).
+		Select("t.id").
+		Group("t.id").
+		Having("COUNT(DISTINCT a.id) >= ?", minCount)
+	var total int64
+	if err := d.db.WithContext(ctx).Table("(?) AS popular_tags", sub).Count(&total).Error; err != nil {
+		return 0, err
+	}
+	return total, nil
 }

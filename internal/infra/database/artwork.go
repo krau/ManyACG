@@ -181,3 +181,26 @@ func (d *DB) CountArtworks(ctx context.Context, que query.ArtworksDB) (int64, er
 	}
 	return count, nil
 }
+
+func (d *DB) QuerySitemapArtworks(ctx context.Context, offset, limit int) ([]*entity.Artwork, error) {
+	q := d.db.WithContext(ctx).Model(&entity.Artwork{}).
+		Select("id", "title", "updated_at", "created_at").
+		Where("r18 = ?", false).
+		Where("EXISTS (SELECT 1 FROM pictures p WHERE p.artwork_id = artworks.id)").
+		Preload("Pictures", func(db *gorm.DB) *gorm.DB {
+			return db.Select("id", "artwork_id", "thumbnail", "storage_info", "order_index").
+				Order("order_index ASC")
+		}).
+		Order("created_at DESC")
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	if offset > 0 {
+		q = q.Offset(offset)
+	}
+	var artworks []*entity.Artwork
+	if err := q.Find(&artworks).Error; err != nil {
+		return nil, err
+	}
+	return artworks, nil
+}
