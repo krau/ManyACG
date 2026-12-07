@@ -35,6 +35,7 @@ type SiteConfig struct {
 type LimiterConfig struct {
 	Enable bool `toml:"enable" mapstructure:"enable" json:"enable" yaml:"enable"`
 	// in seconds
-	Expiration int `toml:"expiration" mapstructure:"expiration" json:"expiration" yaml:"expiration"`
-	Max        int `toml:"max" mapstructure:"max" json:"max" yaml:"max"`
+	Expiration  int    `toml:"expiration" mapstructure:"expiration" json:"expiration" yaml:"expiration"`
+	Max         int    `toml:"max" mapstructure:"max" json:"max" yaml:"max"`
+	BypassToken string `toml:"bypass_token" mapstructure:"bypass_token" json:"bypass_token" yaml:"bypass_token"`
 }

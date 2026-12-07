@@ -2,6 +2,7 @@ package rest
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"net"
 	"strings"
@@ -45,7 +46,24 @@ func WithTelegramBot(bot common.TelegramBot) RestAppOption {
 	}
 }
 
-const pictureFileRoutePrefix = "/api/v1/picture/file/"
+const (
+	pictureFileRoutePrefix = "/api/v1/picture/file/"
+	ssrBypassHeader        = "X-SSR-Bypass"
+)
+
+func shouldBypassLimiter(c fiber.Ctx, bypassToken string) bool {
+	if bypassToken != "" {
+		if got := c.Get(ssrBypassHeader); got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(bypassToken)) == 1 {
+			return true
+		}
+	}
+	if c.Get(fiber.HeaderXForwardedFor) == "" {
+		if ip := c.RequestCtx().RemoteIP(); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
+			return true
+		}
+	}
+	return false
+}
 
 func New(cfg runtimecfg.RestConfig, app runtimecfg.AppConfig, serv *service.Service, store kvstor.KVStore, opts ...RestAppOption) (*RestApp, error) {
 	if (app.IsMain() || app.Capabilities.Has(runtimecfg.CapabilityRead)) && serv == nil {
@@ -97,9 +115,13 @@ func New(cfg runtimecfg.RestConfig, app runtimecfg.AppConfig, serv *service.Serv
 	}
 
 	if cfg.Limit.Enable {
+		bypassToken := cfg.Limit.BypassToken
 		fiberApp.Use(limiter.New(limiter.Config{
 			Expiration: time.Duration(cfg.Limit.Expiration) * time.Second,
 			Max:        cfg.Limit.Max,
+			Next: func(c fiber.Ctx) bool {
+				return shouldBypassLimiter(c, bypassToken)
+			},
 		}))
 	}
 	fiberApp.Use(cors.New())
