@@ -39,6 +39,7 @@ func GenerateAtomFeed(ctx fiber.Ctx) error {
 	if err != nil {
 		return common.NewError(fiber.StatusInternalServerError, "failed to generate atom feed")
 	}
+	ctx.Set(fiber.HeaderCacheControl, "public, max-age=600")
 	ctx.Set(fiber.HeaderContentType, fiber.MIMEApplicationXML)
 	ctx.Send([]byte(atom))
 	return nil

@@ -52,6 +52,7 @@ func HandleGetPictureFileByID(ctx fiber.Ctx) error {
 		defer file.Close()
 		filePath = file.Name()
 	}
+	ctx.Set(fiber.HeaderCacheControl, "public, max-age=31536000, immutable")
 	ctx.Set(fiber.HeaderContentDisposition, "inline; filename=\""+serv.PrettyFileName(picture.Artwork, picture)+"\"")
 	return ctx.SendFile(filePath, fiber.SendFile{Compress: true})
 }
@@ -159,6 +160,7 @@ func NewSizedPictureFileHandler(updateMIME bool) fiber.Handler {
 					}()
 				}
 			}
+			ctx.Set(fiber.HeaderCacheControl, "public, max-age=31536000, immutable")
 			ctx.Set(fiber.HeaderContentDisposition, "inline")
 
 			var fullReader io.Reader = bytes.NewReader(buf)
