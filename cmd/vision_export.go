@@ -582,6 +582,9 @@ func runVisionExport(cmd *cobra.Command, _ []string) error {
 func visionExportConfig(opts visionExportOptions) (runtimecfg.VisionConfig, []string, error) {
 	cfg := runtimecfg.Get().Vision
 	cfg.Enable = true
+	// The export tool always emits raw legacy labels, regardless of the main
+	// service engine.
+	cfg.Engine = runtimecfg.VisionEngineLegacy
 	cfg.Detectors = runtimecfg.VisionDetectorNames()
 	cfg.Workers = opts.inferenceWorkers
 	cfg.IntraOpThreads = opts.intraOpThreads

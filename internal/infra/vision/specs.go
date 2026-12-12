@@ -32,6 +32,10 @@ type modelSpec struct {
 	Threshold    float64
 	IoUThreshold float64
 	InputSize    int
+
+	Letterbox       bool
+	MaxDetections   int
+	ClassThresholds map[string]float64
 }
 
 func (s modelSpec) Version() string {
@@ -123,7 +127,21 @@ var builtinModels = map[string]modelSpec{
 }
 
 func specsForConfig(cfg runtimecfg.VisionConfig) ([]modelSpec, error) {
+	if cfg.NormalizedEngine() == runtimecfg.VisionEngineDistill {
+		spec, err := distillSpec(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return []modelSpec{spec}, nil
+	}
 	enabled := cfg.EnabledDetectorSet()
+	if cfg.NormalizedEngine() == runtimecfg.VisionEngineTeacher16 {
+		detectors := runtimecfg.VisionDetectorNames()
+		enabled = make(map[string]struct{}, len(detectors))
+		for _, detector := range detectors {
+			enabled[detector] = struct{}{}
+		}
+	}
 	var specs []modelSpec
 	for detector := range enabled {
 		spec, ok := builtinModels[detector]
@@ -171,9 +189,60 @@ func PipelineVersion(cfg runtimecfg.VisionConfig) (string, error) {
 		return "", err
 	}
 	hash := sha256.New()
+	if cfg.NormalizedEngine() == runtimecfg.VisionEngineLegacy {
+		for _, spec := range specs {
+			_, _ = fmt.Fprintf(hash, "%s|%s|%s|%.8f|%.8f|%d;",
+				spec.Detector, spec.Name, spec.Revision, spec.Threshold, spec.IoUThreshold, spec.InputSize)
+		}
+		return "objects-" + hex.EncodeToString(hash.Sum(nil))[:12], nil
+	}
+	_, _ = fmt.Fprintf(hash, "engine=%s;", cfg.NormalizedEngine())
 	for _, spec := range specs {
-		_, _ = fmt.Fprintf(hash, "%s|%s|%s|%.8f|%.8f|%d;",
-			spec.Detector, spec.Name, spec.Revision, spec.Threshold, spec.IoUThreshold, spec.InputSize)
+		_, _ = fmt.Fprintf(hash, "%s|%s|%s|%.8f|%.8f|%d|%t|%d;",
+			spec.Detector, spec.Name, spec.Revision, spec.Threshold, spec.IoUThreshold,
+			spec.InputSize, spec.Letterbox, spec.MaxDetections)
+	}
+	_, _ = fmt.Fprintf(hash, "nms=%.8f|%d;", cfg.DistillIoUThreshold(), cfg.DistillMaxDet())
+	labels := make([]string, 0, len(cfg.ClassThresholds))
+	for label := range cfg.ClassThresholds {
+		labels = append(labels, label)
+	}
+	slices.Sort(labels)
+	for _, label := range labels {
+		_, _ = fmt.Fprintf(hash, "class:%s=%.8f;", label, cfg.ClassThresholds[label])
 	}
 	return "objects-" + hex.EncodeToString(hash.Sum(nil))[:12], nil
+}
+
+func distillSpec(cfg runtimecfg.VisionConfig) (modelSpec, error) {
+	for label := range cfg.ClassThresholds {
+		if _, ok := unifiedClassIndex[label]; !ok {
+			return modelSpec{}, fmt.Errorf("vision.class_thresholds contains unknown class %q", label)
+		}
+	}
+	thresholds := make(map[string]float64, len(cfg.ClassThresholds))
+	for label, threshold := range cfg.ClassThresholds {
+		thresholds[label] = threshold
+	}
+	spec := modelSpec{
+		Detector:        "distill",
+		Name:            "yolo26m_v2",
+		FileName:        "model.onnx",
+		Kind:            modelKindYOLO,
+		Labels:          unifiedLabels(),
+		Threshold:       cfg.DistillThreshold(),
+		IoUThreshold:    cfg.DistillIoUThreshold(),
+		InputSize:       640,
+		Letterbox:       true,
+		MaxDetections:   cfg.DistillMaxDet(),
+		ClassThresholds: thresholds,
+	}
+	if cfg.Distill.ModelPath != "" {
+		spec.LocalFile = cfg.Distill.ModelPath
+	}
+	if cfg.Distill.SHA256 != "" {
+		spec.SHA256 = strings.ToLower(strings.TrimSpace(cfg.Distill.SHA256))
+		spec.Revision = spec.SHA256
+	}
+	return spec, nil
 }

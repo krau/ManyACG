@@ -19,6 +19,11 @@ type manager struct {
 	yoloDetectors   []*yoloDetector
 	nudeNet         *nudeNetDetector
 	loadedDetectors []string
+
+	teacher16     bool
+	distill       *yoloDetector
+	unifiedIoU    float64
+	unifiedMaxDet int
 }
 
 type detectorSessionConfig struct {
@@ -108,6 +113,9 @@ func Init(ctx context.Context, cfg runtimecfg.VisionConfig) (Engine, error) {
 	result := &manager{
 		pipelineVersion: pipelineVersion,
 		engine:          engine,
+		teacher16:       cfg.NormalizedEngine() == runtimecfg.VisionEngineTeacher16,
+		unifiedIoU:      cfg.DistillIoUThreshold(),
+		unifiedMaxDet:   cfg.DistillMaxDet(),
 	}
 	sessionConfig := detectorSessionConfig{
 		intraOpThreads:    cfg.IntraOpThreads,
@@ -125,6 +133,9 @@ func Init(ctx context.Context, cfg runtimecfg.VisionConfig) (Engine, error) {
 			}
 			result.yoloDetectors = append(result.yoloDetectors, detector)
 			result.loadedDetectors = append(result.loadedDetectors, spec.Detector)
+			if spec.Detector == "distill" {
+				result.distill = detector
+			}
 		case modelKindNudeNet:
 			detector, err := newNudeNetDetector(engine, spec, modelPath, sessionConfig)
 			if err != nil {
@@ -164,6 +175,26 @@ func (m *manager) Analyze(ctx context.Context, img image.Image) ([]Detection, er
 	if img == nil || img.Bounds().Dx() <= 0 || img.Bounds().Dy() <= 0 {
 		return nil, fmt.Errorf("invalid input image")
 	}
+	var detections []Detection
+	var err error
+	if m.distill != nil {
+		detections, err = m.distill.detectLetterbox(ctx, img)
+	} else {
+		detections, err = m.detectTeachers(ctx, img)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if m.teacher16 {
+		detections = unifyTeacherDetections(detections,
+			img.Bounds().Dx(), img.Bounds().Dy(), m.unifiedIoU, m.unifiedMaxDet)
+	}
+	assignSubjectIndexes(detections)
+	detections = filterAndSortDetections(detections)
+	return detections, nil
+}
+
+func (m *manager) detectTeachers(ctx context.Context, img image.Image) ([]Detection, error) {
 	var detections []Detection
 	// YOLO detectors with the same input size share one resized NCHW tensor.
 	// The tensor is read-only and can be passed to each independent session.
@@ -215,8 +246,6 @@ func (m *manager) Analyze(ctx context.Context, img image.Image) ([]Detection, er
 		}
 		detections = append(detections, items...)
 	}
-	assignSubjectIndexes(detections)
-	detections = filterAndSortDetections(detections)
 	return detections, nil
 }
 

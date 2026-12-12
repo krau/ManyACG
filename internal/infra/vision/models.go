@@ -92,7 +92,7 @@ func ensureModel(ctx context.Context, modelDir string, spec modelSpec) error {
 		}
 	}
 	if spec.URL == "" {
-		return fmt.Errorf("object model %s has no download URL", spec.Detector)
+		return fmt.Errorf("object model %s is not available at %s; place the file there or configure its path", spec.Detector, path)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err

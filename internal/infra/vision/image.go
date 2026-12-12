@@ -21,6 +21,64 @@ func resizeBilinear(src image.Image, width, height int) *image.RGBA {
 	return dst
 }
 
+type letterboxTransform struct {
+	Scale        float64
+	PadX         int
+	PadY         int
+	InputSize    int
+	NewWidth     int
+	NewHeight    int
+	SourceWidth  int
+	SourceHeight int
+}
+
+// newLetterboxTransform mirrors Ultralytics' letterbox geometry: the image keeps
+// its aspect ratio, is resized to the longest side and padded with 114.
+func newLetterboxTransform(width, height, size int) letterboxTransform {
+	transform := letterboxTransform{
+		InputSize:    size,
+		SourceWidth:  width,
+		SourceHeight: height,
+	}
+	if width <= 0 || height <= 0 || size <= 0 {
+		return transform
+	}
+	transform.Scale = math.Min(float64(size)/float64(width), float64(size)/float64(height))
+	transform.NewWidth = max(1, int(math.Round(float64(width)*transform.Scale)))
+	transform.NewHeight = max(1, int(math.Round(float64(height)*transform.Scale)))
+	transform.PadX = int(math.Round(float64(size-transform.NewWidth)/2 - 0.1))
+	transform.PadY = int(math.Round(float64(size-transform.NewHeight)/2 - 0.1))
+	return transform
+}
+
+// mapRect converts a rectangle in letterboxed input coordinates back to source
+// image pixels.
+func (t letterboxTransform) mapRect(rect Rect) Rect {
+	if t.Scale <= 0 {
+		return Rect{}
+	}
+	return Rect{
+		X1: (rect.X1 - float64(t.PadX)) / t.Scale,
+		Y1: (rect.Y1 - float64(t.PadY)) / t.Scale,
+		X2: (rect.X2 - float64(t.PadX)) / t.Scale,
+		Y2: (rect.Y2 - float64(t.PadY)) / t.Scale,
+	}
+}
+
+func letterboxRGBA(img image.Image, size int) (*image.RGBA, letterboxTransform) {
+	bounds := img.Bounds()
+	transform := newLetterboxTransform(bounds.Dx(), bounds.Dy(), size)
+	canvas := image.NewRGBA(image.Rect(0, 0, size, size))
+	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(color.RGBA{R: 114, G: 114, B: 114, A: 255}), image.Point{}, draw.Src)
+	if transform.Scale <= 0 || transform.NewWidth <= 0 || transform.NewHeight <= 0 {
+		return canvas, transform
+	}
+	scaled := resizeBilinear(img, transform.NewWidth, transform.NewHeight)
+	draw.Draw(canvas, image.Rect(transform.PadX, transform.PadY,
+		transform.PadX+transform.NewWidth, transform.PadY+transform.NewHeight), scaled, image.Point{}, draw.Src)
+	return canvas, transform
+}
+
 func flattenOnWhite(src image.Image) *image.RGBA {
 	bounds := src.Bounds()
 	dst := image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))

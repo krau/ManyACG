@@ -61,6 +61,60 @@ func prepareYOLOInput(img image.Image, size int) (*ort.Value, error) {
 	return ort.NewTensor([]int64{1, 3, int64(size), int64(size)}, inputData)
 }
 
+func prepareLetterboxInput(img image.Image, size int) (*ort.Value, letterboxTransform, error) {
+	canvas, transform := letterboxRGBA(img, size)
+	inputData := rgbaToNCHW01(canvas)
+	input, err := ort.NewTensor([]int64{1, 3, int64(size), int64(size)}, inputData)
+	return input, transform, err
+}
+
+// detectLetterbox runs a single-class-space distill model that was trained with
+// aspect-preserving letterbox preprocessing.
+func (d *yoloDetector) detectLetterbox(ctx context.Context, img image.Image) ([]Detection, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	input, transform, err := prepareLetterboxInput(img, d.spec.InputSize)
+	if err != nil {
+		return nil, err
+	}
+	defer input.Close()
+	shape, values, err := d.runAndRead(input)
+	if err != nil {
+		return nil, err
+	}
+	candidates, err := decodeDistillOutput(values, shape, transform, d.spec.Labels,
+		d.spec.Threshold, d.spec.ClassThresholds, d.spec.IoUThreshold, d.spec.MaxDetections)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	width, height := img.Bounds().Dx(), img.Bounds().Dy()
+	result := make([]Detection, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.classID < 0 || candidate.classID >= len(d.spec.Labels) {
+			continue
+		}
+		label := d.spec.Labels[candidate.classID]
+		kind, displayName, side, exposure := classifyUnified(label)
+		result = append(result, Detection{
+			Detector:     d.spec.Detector,
+			Model:        d.spec.Version(),
+			Label:        label,
+			Kind:         kind,
+			DisplayName:  displayName,
+			Side:         side,
+			Exposure:     exposure,
+			SubjectIndex: -1,
+			Confidence:   candidate.score,
+			BBox:         normalizeRect(candidate.rect, width, height),
+		})
+	}
+	return result, nil
+}
+
 func (d *yoloDetector) detectWithInput(ctx context.Context, img image.Image, input *ort.Value) ([]Detection, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -181,6 +235,63 @@ func decodeYOLOOutput(values []float32, shape []int64, inputSize, imageWidth, im
 		candidates = append(candidates, yoloCandidate{rect: rect, score: score, classID: classID})
 	}
 	return nonMaximumSuppression(candidates, iouThreshold, 0), nil
+}
+
+// decodeDistillOutput decodes the raw Ultralytics-style output
+// [1, 4+classes, anchors] of a letterbox-trained model, applies global and
+// per-class thresholds and deduplicates boxes per class.
+func decodeDistillOutput(values []float32, shape []int64, transform letterboxTransform, labels []string,
+	threshold float64, classThresholds map[string]float64, iouThreshold float64, maxDet int) ([]yoloCandidate, error) {
+	if len(shape) != 3 {
+		return nil, fmt.Errorf("unsupported distill output shape %v", shape)
+	}
+	if shape[0] < 1 || shape[2] <= 0 || len(labels) == 0 {
+		return nil, fmt.Errorf("invalid distill output shape %v", shape)
+	}
+	attributes := int(shape[1])
+	boxes := int(shape[2])
+	if attributes != 4+len(labels) {
+		return nil, fmt.Errorf("distill output has %d attributes, want 4+%d", attributes, len(labels))
+	}
+	if len(values) < attributes*boxes {
+		return nil, fmt.Errorf("distill output has %d values, expected at least %d", len(values), attributes*boxes)
+	}
+
+	candidates := make([]yoloCandidate, 0, 64)
+	for i := range boxes {
+		classID := 0
+		score := float64(values[4*boxes+i])
+		for classIndex := 1; classIndex < len(labels); classIndex++ {
+			candidateScore := float64(values[(4+classIndex)*boxes+i])
+			if candidateScore > score {
+				score = candidateScore
+				classID = classIndex
+			}
+		}
+		limit := threshold
+		if perClass, ok := classThresholds[labels[classID]]; ok && perClass > 0 {
+			limit = perClass
+		}
+		if score < limit {
+			continue
+		}
+		centerX := float64(values[i])
+		centerY := float64(values[boxes+i])
+		boxWidth := float64(values[2*boxes+i])
+		boxHeight := float64(values[3*boxes+i])
+		rect := transform.mapRect(Rect{
+			X1: centerX - boxWidth/2,
+			Y1: centerY - boxHeight/2,
+			X2: centerX + boxWidth/2,
+			Y2: centerY + boxHeight/2,
+		})
+		rect = clipRect(rect, float64(transform.SourceWidth), float64(transform.SourceHeight))
+		if !validRect(rect) {
+			continue
+		}
+		candidates = append(candidates, yoloCandidate{rect: rect, score: score, classID: classID})
+	}
+	return nonMaximumSuppressionPerClass(candidates, iouThreshold, maxDet), nil
 }
 
 func nonMaximumSuppression(candidates []yoloCandidate, iouThreshold float64, topK int) []yoloCandidate {

@@ -5,6 +5,12 @@ import (
 	"slices"
 )
 
+const (
+	VisionEngineLegacy    = "legacy"
+	VisionEngineTeacher16 = "teacher16"
+	VisionEngineDistill   = "distill"
+)
+
 var defaultVisionDetectors = []string{
 	"head",
 	"eye",
@@ -36,8 +42,18 @@ type VisionModelOverride struct {
 	MaxInferenceSize int     `toml:"max_inference_size" mapstructure:"max_inference_size" json:"max_inference_size" yaml:"max_inference_size"`
 }
 
+type VisionDistillConfig struct {
+	ModelPath string `toml:"model_path" mapstructure:"model_path" json:"model_path" yaml:"model_path"`
+	SHA256    string `toml:"sha256" mapstructure:"sha256" json:"sha256" yaml:"sha256"`
+
+	Threshold    float64 `toml:"threshold" mapstructure:"threshold" json:"threshold" yaml:"threshold"`
+	IoUThreshold float64 `toml:"iou_threshold" mapstructure:"iou_threshold" json:"iou_threshold" yaml:"iou_threshold"`
+	MaxDet       int     `toml:"max_det" mapstructure:"max_det" json:"max_det" yaml:"max_det"`
+}
+
 type VisionConfig struct {
 	Enable            bool   `toml:"enable" mapstructure:"enable" json:"enable" yaml:"enable"`
+	Engine            string `toml:"engine" mapstructure:"engine" json:"engine" yaml:"engine"`
 	RuntimePath       string `toml:"runtime_path" mapstructure:"runtime_path" json:"runtime_path" yaml:"runtime_path"`
 	ExecutionProvider string `toml:"execution_provider" mapstructure:"execution_provider" json:"execution_provider" yaml:"execution_provider"`
 	DeviceID          int    `toml:"device_id" mapstructure:"device_id" json:"device_id" yaml:"device_id"`
@@ -56,6 +72,38 @@ type VisionConfig struct {
 	EnqueueBatchSize int    `toml:"enqueue_batch_size" mapstructure:"enqueue_batch_size" json:"enqueue_batch_size" yaml:"enqueue_batch_size"`
 
 	Overrides map[string]VisionModelOverride `toml:"overrides" mapstructure:"overrides" json:"overrides" yaml:"overrides"`
+
+	Distill         VisionDistillConfig    `toml:"distill" mapstructure:"distill" json:"distill" yaml:"distill"`
+	ClassThresholds map[string]float64     `toml:"class_thresholds" mapstructure:"class_thresholds" json:"class_thresholds" yaml:"class_thresholds"`
+}
+
+// NormalizedEngine returns the configured engine name, defaulting to legacy.
+func (c VisionConfig) NormalizedEngine() string {
+	if c.Engine == "" {
+		return VisionEngineLegacy
+	}
+	return c.Engine
+}
+
+func (c VisionConfig) DistillThreshold() float64 {
+	if c.Distill.Threshold > 0 {
+		return c.Distill.Threshold
+	}
+	return 0.25
+}
+
+func (c VisionConfig) DistillIoUThreshold() float64 {
+	if c.Distill.IoUThreshold > 0 {
+		return c.Distill.IoUThreshold
+	}
+	return 0.7
+}
+
+func (c VisionConfig) DistillMaxDet() int {
+	if c.Distill.MaxDet > 0 {
+		return c.Distill.MaxDet
+	}
+	return 300
 }
 
 func (c VisionConfig) EnabledDetectorSet() map[string]struct{} {
@@ -74,9 +122,34 @@ func VisionDetectorNames() []string {
 	return append([]string(nil), knownVisionDetectors...)
 }
 
+func sameDetectorSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[string]struct{}, len(a))
+	for _, detector := range a {
+		if _, duplicate := set[detector]; duplicate {
+			return false
+		}
+		set[detector] = struct{}{}
+	}
+	for _, detector := range b {
+		if _, ok := set[detector]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (c VisionConfig) Validate() error {
 	if !c.Enable {
 		return nil
+	}
+	engine := c.NormalizedEngine()
+	switch engine {
+	case VisionEngineLegacy, VisionEngineTeacher16, VisionEngineDistill:
+	default:
+		return fmt.Errorf("vision.engine must be legacy, teacher16 or distill")
 	}
 	if c.Workers <= 0 || c.Workers > 8 {
 		return fmt.Errorf("vision.workers must be between 1 and 8")
@@ -107,8 +180,28 @@ func (c VisionConfig) Validate() error {
 	if c.EnqueueBatchSize <= 0 {
 		return fmt.Errorf("vision.enqueue_batch_size must be greater than 0")
 	}
+	if c.Distill.Threshold < 0 || c.Distill.Threshold >= 1 {
+		return fmt.Errorf("vision.distill.threshold must be in [0, 1)")
+	}
+	if c.Distill.IoUThreshold < 0 || c.Distill.IoUThreshold >= 1 {
+		return fmt.Errorf("vision.distill.iou_threshold must be in [0, 1)")
+	}
+	if c.Distill.MaxDet < 0 {
+		return fmt.Errorf("vision.distill.max_det must not be negative")
+	}
+	for label, threshold := range c.ClassThresholds {
+		if threshold <= 0 || threshold > 1 {
+			return fmt.Errorf("vision.class_thresholds[%q] must be in (0, 1]", label)
+		}
+	}
+	if engine == VisionEngineDistill && len(c.Detectors) > 0 {
+		return fmt.Errorf("vision.detectors must be empty when vision.engine is distill")
+	}
+	if engine == VisionEngineTeacher16 && len(c.Detectors) > 0 && !sameDetectorSet(c.Detectors, knownVisionDetectors) {
+		return fmt.Errorf("vision.engine teacher16 loads all nine detectors; leave vision.detectors empty or list all of them")
+	}
 	detectors := c.Detectors
-	if len(detectors) == 0 {
+	if engine == VisionEngineLegacy && len(detectors) == 0 {
 		detectors = defaultVisionDetectors
 	}
 	for i, detector := range detectors {
