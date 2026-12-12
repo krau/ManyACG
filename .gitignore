@@ -14,6 +14,8 @@ dist/
 *.db-journal
 *.log
 imgcache/
+models/
+lib/
 test.json
 manyacg
 manyacg.exe

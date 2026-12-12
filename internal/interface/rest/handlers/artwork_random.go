@@ -40,7 +40,10 @@ func HandleRandomArtworks(ctx fiber.Ctx) error {
 		return mapArtworkQueryError(err)
 	}
 	cfg := common.MustGetState[runtimecfg.RestConfig](ctx, common.StateKeyConfig)
-	resp := artworksResponseFromEntity(ctx, artworks, cfg, serv)
+	resp, err := artworksResponseFromEntity(ctx, artworks, cfg, serv, false)
+	if err != nil {
+		return err
+	}
 	if len(resp) == 0 {
 		return common.NewError(fiber.StatusNotFound, "no artworks found")
 	}
@@ -128,6 +131,9 @@ func HandleGetArtworkByID(ctx fiber.Ctx) error {
 		return err
 	}
 	cfg := common.MustGetState[runtimecfg.RestConfig](ctx, common.StateKeyConfig)
-	resp := artworksResponseFromEntity(ctx, []*entity.Artwork{artwork}, cfg, serv)
+	resp, err := artworksResponseFromEntity(ctx, []*entity.Artwork{artwork}, cfg, serv, true)
+	if err != nil {
+		return err
+	}
 	return ctx.JSON(common.NewSuccess(resp[0]))
 }

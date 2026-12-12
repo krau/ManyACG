@@ -14,6 +14,7 @@ require (
 	github.com/duke-git/lancet/v2 v2.4.0
 	github.com/gabriel-vasile/mimetype v1.4.16
 	github.com/gen2brain/avif v0.6.0
+	github.com/getcharzp/onnxruntime_purego v1.28.0
 	github.com/go-playground/validator/v10 v10.30.6
 	github.com/goccy/go-json v0.12.0
 	github.com/gofiber/fiber/v3 v3.7.0

@@ -11,6 +11,7 @@ type Repositories interface {
 	Artwork() Artwork
 	Tag() Tag
 	Picture() Picture
+	Vision() Vision
 	Ugoira() Ugoira
 	Video() Video
 	DeletedRecord() DeletedRecord

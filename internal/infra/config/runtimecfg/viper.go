@@ -20,6 +20,7 @@ type Config struct {
 	Telegram TelegramConfig `toml:"telegram" mapstructure:"telegram" json:"telegram" yaml:"telegram"`
 	Source   SourceConfig   `toml:"source" mapstructure:"source" json:"source" yaml:"source"`
 	Tagging  TaggingConfig  `toml:"tagging" mapstructure:"tagging" json:"tagging" yaml:"tagging"`
+	Vision   VisionConfig   `toml:"vision" mapstructure:"vision" json:"vision" yaml:"vision"`
 	Database databaseConfig `toml:"database" mapstructure:"database" json:"database" yaml:"database"`
 	// some common packages config
 	Log  LogConfig  `toml:"log" mapstructure:"log" json:"log" yaml:"log"`
@@ -170,6 +171,9 @@ func (c Config) Validate() error {
 	if err := c.Scheduler.Validate(); err != nil {
 		return err
 	}
+	if err := c.Vision.Validate(); err != nil {
+		return err
+	}
 	if err := c.Internal.Gateway.Validate(); err != nil {
 		return err
 	}
@@ -250,7 +254,7 @@ func loadConfig() Config {
 		"internal.agent.known_hosts":         "",
 
 		"database.type":         "sqlite",
-		"database.dsn":          `file:manyacg.db?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_txlock=deferred`,
+		"database.dsn":          `file:manyacg.db?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=deferred`,
 		"database.auto_migrate": true,
 
 		"kvdb.type":             "bbolt",
@@ -274,6 +278,22 @@ func loadConfig() Config {
 		"imseek.build_debounce_sec": 2,
 		"imseek.min_matches":        8,
 		"imseek.min_score":          float32(25),
+
+		"vision.enable":             false,
+		"vision.runtime_path":       "",
+		"vision.execution_provider": "cpu",
+		"vision.device_id":          0,
+		"vision.model_dir":          "./models/vision",
+		"vision.pipeline_version":   "",
+		"vision.detectors":          defaultVisionDetectors,
+		"vision.workers":            1,
+		"vision.rescan_interval":    600,
+		"vision.max_attempts":       5,
+		"vision.timeout_seconds":    120,
+		"vision.max_source_pixels":  uint64(50_000_000),
+		"vision.intra_op_threads":   1,
+		"vision.auto_download":      false,
+		"vision.enqueue_batch_size": 200,
 	}
 
 	for key, value := range defaults {

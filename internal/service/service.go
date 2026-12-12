@@ -12,22 +12,27 @@ import (
 	"github.com/krau/ManyACG/internal/infra/source"
 	"github.com/krau/ManyACG/internal/infra/storage"
 	"github.com/krau/ManyACG/internal/infra/tagging"
+	"github.com/krau/ManyACG/internal/infra/vision"
+	"github.com/krau/ManyACG/internal/infra/visionqueue"
 	"github.com/krau/ManyACG/internal/repo"
 	"github.com/krau/ManyACG/internal/shared"
 )
 
 type Service struct {
-	repos      repo.Repositories
-	searcher   search.Searcher
-	indexer    search.Indexer
-	tagger     tagging.Tagger
-	storages   map[shared.StorageType]storage.Storage
-	namers     map[shared.SourceType]source.ArtworkNamer
-	pollers    map[shared.SourceType]source.ArtworkPoller
-	fetcher    source.ArtworkFetcher
-	downloader httpclient.Fetcher
-	storCfg    runtimecfg.StorageConfig
-	imseek     imseek.Engine
+	repos                 repo.Repositories
+	searcher              search.Searcher
+	indexer               search.Indexer
+	tagger                tagging.Tagger
+	vision                vision.Engine
+	visionQueue           *visionqueue.Queue
+	visionMaxSourcePixels uint64
+	storages              map[shared.StorageType]storage.Storage
+	namers                map[shared.SourceType]source.ArtworkNamer
+	pollers               map[shared.SourceType]source.ArtworkPoller
+	fetcher               source.ArtworkFetcher
+	downloader            httpclient.Fetcher
+	storCfg               runtimecfg.StorageConfig
+	imseek                imseek.Engine
 
 	indexRepairMu       sync.Mutex
 	indexRepairProgress ArtworkIndexProgress
@@ -41,6 +46,21 @@ func WithImseek(e imseek.Engine) Option {
 
 func WithIndexer(indexer search.Indexer) Option {
 	return func(s *Service) { s.indexer = indexer }
+}
+
+func WithVision(engine vision.Engine, maxSourcePixels uint64) Option {
+	return func(s *Service) {
+		if engine != nil {
+			s.vision = engine
+		} else {
+			s.vision = vision.Disabled()
+		}
+		s.visionMaxSourcePixels = maxSourcePixels
+	}
+}
+
+func WithVisionQueue(queue *visionqueue.Queue) Option {
+	return func(s *Service) { s.visionQueue = queue }
 }
 
 func WithSourcePollers(pollers map[shared.SourceType]source.ArtworkPoller) Option {
