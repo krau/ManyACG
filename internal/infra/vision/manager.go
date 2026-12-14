@@ -16,14 +16,7 @@ import (
 type manager struct {
 	pipelineVersion string
 	engine          *ort.Engine
-	yoloDetectors   []*yoloDetector
-	nudeNet         *nudeNetDetector
-	loadedDetectors []string
-
-	teacher16     bool
-	distill       *yoloDetector
-	unifiedIoU    float64
-	unifiedMaxDet int
+	detector        *yoloDetector
 }
 
 type detectorSessionConfig struct {
@@ -75,25 +68,18 @@ func Init(ctx context.Context, cfg runtimecfg.VisionConfig) (Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.AutoDownload {
-		if _, err := PullModels(ctx, cfg); err != nil {
-			return nil, err
-		}
+	spec := specs[0]
+	path := spec.LocalPath()
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("object model %s is unavailable at %s: %w", spec.Detector, path, err)
 	}
-	for _, spec := range specs {
-		path := spec.LocalPath(cfg.ModelDir)
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil, fmt.Errorf("object model %s is unavailable at %s (run `manyacg vision models pull`): %w",
-				spec.Detector, path, err)
-		}
-		if spec.Size > 0 && info.Size() != spec.Size {
-			return nil, fmt.Errorf("object model %s has size %d, expected %d", spec.Detector, info.Size(), spec.Size)
-		}
-		if spec.SHA256 != "" {
-			if err := verifySHA256(path, spec.SHA256); err != nil {
-				return nil, fmt.Errorf("object model %s: %w", spec.Detector, err)
-			}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("object model %s is not a regular file: %s", spec.Detector, path)
+	}
+	if spec.SHA256 != "" {
+		if err := verifySHA256(path, spec.SHA256); err != nil {
+			return nil, fmt.Errorf("object model %s: %w", spec.Detector, err)
 		}
 	}
 
@@ -110,43 +96,21 @@ func Init(ctx context.Context, cfg runtimecfg.VisionConfig) (Engine, error) {
 		engine.Close()
 		return nil, err
 	}
-	result := &manager{
-		pipelineVersion: pipelineVersion,
-		engine:          engine,
-		teacher16:       cfg.NormalizedEngine() == runtimecfg.VisionEngineTeacher16,
-		unifiedIoU:      cfg.DistillIoUThreshold(),
-		unifiedMaxDet:   cfg.DistillMaxDet(),
-	}
 	sessionConfig := detectorSessionConfig{
 		intraOpThreads:    cfg.IntraOpThreads,
 		executionProvider: cfg.ExecutionProvider,
 		deviceID:          cfg.DeviceID,
 	}
-	for _, spec := range specs {
-		modelPath := spec.LocalPath(cfg.ModelDir)
-		switch spec.Kind {
-		case modelKindYOLO:
-			detector, err := newYOLODetector(engine, spec, modelPath, sessionConfig)
-			if err != nil {
-				_ = result.Close()
-				return nil, err
-			}
-			result.yoloDetectors = append(result.yoloDetectors, detector)
-			result.loadedDetectors = append(result.loadedDetectors, spec.Detector)
-			if spec.Detector == "distill" {
-				result.distill = detector
-			}
-		case modelKindNudeNet:
-			detector, err := newNudeNetDetector(engine, spec, modelPath, sessionConfig)
-			if err != nil {
-				_ = result.Close()
-				return nil, err
-			}
-			result.nudeNet = detector
-			result.loadedDetectors = append(result.loadedDetectors, spec.Detector)
-		}
+	detector, err := newYOLODetector(engine, spec, path, sessionConfig)
+	if err != nil {
+		engine.Close()
+		return nil, err
 	}
-	return result, nil
+	return &manager{
+		pipelineVersion: pipelineVersion,
+		engine:          engine,
+		detector:        detector,
+	}, nil
 }
 
 func (m *manager) Enabled() bool { return true }
@@ -154,7 +118,10 @@ func (m *manager) Enabled() bool { return true }
 func (m *manager) PipelineVersion() string { return m.pipelineVersion }
 
 func (m *manager) LoadedDetectors() []string {
-	return append([]string(nil), m.loadedDetectors...)
+	if m.detector == nil {
+		return nil
+	}
+	return []string{m.detector.spec.Detector}
 }
 
 func (m *manager) AvailableProviders() []string {
@@ -175,91 +142,18 @@ func (m *manager) Analyze(ctx context.Context, img image.Image) ([]Detection, er
 	if img == nil || img.Bounds().Dx() <= 0 || img.Bounds().Dy() <= 0 {
 		return nil, fmt.Errorf("invalid input image")
 	}
-	var detections []Detection
-	var err error
-	if m.distill != nil {
-		detections, err = m.distill.detectLetterbox(ctx, img)
-	} else {
-		detections, err = m.detectTeachers(ctx, img)
-	}
+	detections, err := m.detector.Detect(ctx, img)
 	if err != nil {
 		return nil, err
 	}
-	if m.teacher16 {
-		detections = unifyTeacherDetections(detections,
-			img.Bounds().Dx(), img.Bounds().Dy(), m.unifiedIoU, m.unifiedMaxDet)
-	}
 	assignSubjectIndexes(detections)
-	detections = filterAndSortDetections(detections)
-	return detections, nil
-}
-
-func (m *manager) detectTeachers(ctx context.Context, img image.Image) ([]Detection, error) {
-	var detections []Detection
-	// YOLO detectors with the same input size share one resized NCHW tensor.
-	// The tensor is read-only and can be passed to each independent session.
-	type yoloGroup struct {
-		size      int
-		detectors []*yoloDetector
-	}
-	groups := make([]yoloGroup, 0)
-	groupIndex := make(map[int]int)
-	for _, detector := range m.yoloDetectors {
-		size := detector.spec.InputSize
-		index, ok := groupIndex[size]
-		if !ok {
-			index = len(groups)
-			groupIndex[size] = index
-			groups = append(groups, yoloGroup{size: size})
-		}
-		groups[index].detectors = append(groups[index].detectors, detector)
-	}
-	for _, group := range groups {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		input, err := prepareYOLOInput(img, group.size)
-		if err != nil {
-			return nil, err
-		}
-		for _, detector := range group.detectors {
-			if err := ctx.Err(); err != nil {
-				input.Close()
-				return nil, err
-			}
-			items, err := detector.detectWithInput(ctx, img, input)
-			if err != nil {
-				input.Close()
-				return nil, err
-			}
-			detections = append(detections, items...)
-		}
-		input.Close()
-	}
-	if m.nudeNet != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		items, err := m.nudeNet.Detect(ctx, img)
-		if err != nil {
-			return nil, err
-		}
-		detections = append(detections, items...)
-	}
-	return detections, nil
+	return filterAndSortDetections(detections), nil
 }
 
 func (m *manager) Close() error {
-	closed := make(map[*yoloDetector]struct{})
-	for _, detector := range m.yoloDetectors {
-		if _, ok := closed[detector]; ok {
-			continue
-		}
-		closed[detector] = struct{}{}
-		detector.Close()
-	}
-	if m.nudeNet != nil {
-		m.nudeNet.Close()
+	if m.detector != nil {
+		m.detector.Close()
+		m.detector = nil
 	}
 	if m.engine != nil {
 		m.engine.Close()

@@ -147,7 +147,7 @@ func NewRuntime(ctx context.Context, cfg runtimecfg.Config) (*Runtime, error) {
 			visionQueue = visionqueue.New()
 			log.Info("object detection enabled",
 				"pipeline", visionEngine.PipelineVersion(),
-				"model_dir", cfg.Vision.ModelDir,
+				"model_path", cfg.Vision.ManyACG.ModelPath,
 			)
 			oldCloser := closer
 			closer = func() error {

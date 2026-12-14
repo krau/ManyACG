@@ -42,6 +42,6 @@ COPY --from=builder /app/manyacg .
 COPY --from=builder /tmp/libonnxruntime.so /opt/manyacg/lib/libonnxruntime.so
 RUN ln -s libonnxruntime.so /opt/manyacg/lib/onnxruntime_amd64.so
 
-ENV MANYACG_VISION_MODEL_DIR=/opt/manyacg/models/vision
+ENV MANYACG_VISION_MANYACG_MODEL_PATH=/opt/manyacg/models/vision/manyacg/model.onnx
 
 ENTRYPOINT ["./manyacg"]

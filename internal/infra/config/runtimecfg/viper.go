@@ -280,19 +280,18 @@ func loadConfig() Config {
 		"imseek.min_score":          float32(25),
 
 		"vision.enable":             false,
+		"vision.engine":             VisionEngineManyACG,
 		"vision.runtime_path":       "",
 		"vision.execution_provider": "cpu",
 		"vision.device_id":          0,
-		"vision.model_dir":          "./models/vision",
 		"vision.pipeline_version":   "",
-		"vision.detectors":          defaultVisionDetectors,
+		"vision.manyacg.model_path": DefaultVisionModelPath,
 		"vision.workers":            1,
 		"vision.rescan_interval":    600,
 		"vision.max_attempts":       5,
 		"vision.timeout_seconds":    120,
 		"vision.max_source_pixels":  uint64(50_000_000),
 		"vision.intra_op_threads":   1,
-		"vision.auto_download":      false,
 		"vision.enqueue_batch_size": 200,
 	}
 
