@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 
@@ -125,7 +126,7 @@ func (d *yoloDetector) runAndRead(input *ort.Value) ([]int64, []float32, error) 
 	if err != nil {
 		return nil, nil, err
 	}
-	return shape, values, nil
+	return slices.Clone(shape), slices.Clone(values), nil
 }
 
 // decodeManyACGOutput decodes the raw Ultralytics-style output
