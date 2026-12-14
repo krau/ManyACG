@@ -125,8 +125,8 @@ jobs:
         with:
           tag_name: ${{ env.VERSION }}
           files: |
-            manyacg-${VERSION}-linux-amd64-dynamic.tar.gz
-            manyacg-${VERSION}-linux-amd64-dynamic.tar.gz.sha256
+            manyacg-${{ env.VERSION }}-linux-amd64-dynamic.tar.gz
+            manyacg-${{ env.VERSION }}-linux-amd64-dynamic.tar.gz.sha256
 
   cross-compile:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }} Binaries
