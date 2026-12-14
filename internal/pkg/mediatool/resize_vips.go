@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	vips "github.com/cshum/vipsgen/vips816"
+	vips "github.com/cshum/vipsgen/v2/vips816"
 )
 
 func init() {

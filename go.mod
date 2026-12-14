@@ -9,7 +9,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/charmbracelet/log v1.0.1
 	github.com/corona10/goimagehash v1.1.0
-	github.com/cshum/vipsgen v1.3.11
+	github.com/cshum/vipsgen/v2 v2.2.0
 	github.com/dgraph-io/ristretto/v2 v2.4.2
 	github.com/duke-git/lancet/v2 v2.4.0
 	github.com/ebitengine/purego v0.11.3
