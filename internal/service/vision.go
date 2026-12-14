@@ -234,13 +234,3 @@ func (s *Service) BackfillVisionPictures(ctx context.Context, after ouid.OUID, l
 	s.visionQueue.EnqueueMany(queueSources)
 	return len(sources), next, nil
 }
-
-func (s *Service) VisionDetectors() []string {
-	if s.vision == nil {
-		return nil
-	}
-	if detectorSource, ok := s.vision.(interface{ LoadedDetectors() []string }); ok {
-		return detectorSource.LoadedDetectors()
-	}
-	return nil
-}
