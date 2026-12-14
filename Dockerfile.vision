@@ -13,7 +13,7 @@ COPY . .
 ARG BUILT_AT
 ARG GIT_COMMIT
 ARG VERSION
-ARG ONNXRUNTIME_VERSION=1.28.3
+ARG ONNXRUNTIME_VERSION=1.32.0
 
 RUN curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}.tgz" \
       -o /tmp/onnxruntime.tgz && \
