@@ -70,9 +70,9 @@ type ResponseAnnotationCounts struct {
 	Total           int            `json:"total"`
 	SubjectCount    int            `json:"subject_count"`
 	UnassignedCount int            `json:"unassigned_count"`
-	ByKind          map[string]int `json:"by_kind"`
-	ByLabel         map[string]int `json:"by_label"`
-	ByDetector      map[string]int `json:"by_detector"`
+	ByKind          map[string]int `json:"by_kind,omitempty"`
+	ByLabel         map[string]int `json:"by_label,omitempty"`
+	ByDetector      map[string]int `json:"by_detector,omitempty"`
 }
 
 type ResponseObject struct {
@@ -182,11 +182,6 @@ func pictureAnnotationsResponse(picture *entity.Picture, set *dto.PictureObjectS
 		Status:          "unavailable",
 		Width:           picture.Width,
 		Height:          picture.Height,
-		Counts: ResponseAnnotationCounts{
-			ByKind:     map[string]int{},
-			ByLabel:    map[string]int{},
-			ByDetector: map[string]int{},
-		},
 	}
 	if !available {
 		return response
@@ -197,6 +192,9 @@ func pictureAnnotationsResponse(picture *entity.Picture, set *dto.PictureObjectS
 			objects := []ResponseObject{}
 			response.ObjectsIncluded = true
 			response.Objects = &objects
+			response.Counts.ByKind = map[string]int{}
+			response.Counts.ByLabel = map[string]int{}
+			response.Counts.ByDetector = map[string]int{}
 		}
 		return response
 	}

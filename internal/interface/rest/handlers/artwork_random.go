@@ -131,7 +131,8 @@ func HandleGetArtworkByID(ctx fiber.Ctx) error {
 		return err
 	}
 	cfg := common.MustGetState[runtimecfg.RestConfig](ctx, common.StateKeyConfig)
-	resp, err := artworksResponseFromEntity(ctx, []*entity.Artwork{artwork}, cfg, serv, true)
+	includeObjects := fiber.Query[bool](ctx, "include_objects", false)
+	resp, err := artworksResponseFromEntity(ctx, []*entity.Artwork{artwork}, cfg, serv, includeObjects)
 	if err != nil {
 		return err
 	}

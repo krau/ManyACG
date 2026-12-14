@@ -102,6 +102,11 @@ func TestPictureAnnotationsSummaryAndJobState(t *testing.T) {
 	if strings.Contains(string(encoded), `"objects"`) {
 		t.Fatalf("summary unexpectedly contained object rows: %s", encoded)
 	}
+	if strings.Contains(string(encoded), `"by_kind"`) ||
+		strings.Contains(string(encoded), `"by_label"`) ||
+		strings.Contains(string(encoded), `"by_detector"`) {
+		t.Fatalf("summary unexpectedly contained breakdown maps when objects_included is false: %s", encoded)
+	}
 }
 
 func TestPictureAnnotationsUnavailable(t *testing.T) {
@@ -109,7 +114,7 @@ func TestPictureAnnotationsUnavailable(t *testing.T) {
 	if response.Status != "unavailable" || response.ObjectsIncluded || response.Objects != nil {
 		t.Fatalf("unexpected unavailable response: %+v", response)
 	}
-	if response.Counts.ByKind == nil || response.Counts.ByLabel == nil || response.Counts.ByDetector == nil {
-		t.Fatalf("count maps must not be nil: %+v", response.Counts)
+	if response.Counts.ByKind != nil || response.Counts.ByLabel != nil || response.Counts.ByDetector != nil {
+		t.Fatalf("unavailable breakdown maps should be omitted: %+v", response.Counts)
 	}
 }
