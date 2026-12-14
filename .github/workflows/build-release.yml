@@ -91,6 +91,43 @@ jobs:
           binary_name: manyacg
           build_command: ./build.sh
 
+  linux-amd64-dynamic-libvips:
+    name: Build linux/amd64 dynamic (libvips + vision)
+    needs: create-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build dynamic binary with libvips (Debian 13 glibc)
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --build-arg VERSION=${VERSION} \
+            --build-arg BUILD_AT="${BUILD_TIME}" \
+            --build-arg GIT_COMMIT=${COMMIT} \
+            --target exporter \
+            --output type=local,dest=./output \
+            -f scripts/Dockerfile.vips.dynamic \
+            .
+
+      - name: Package dynamic binary
+        run: |
+          chmod +x ./output/manyacg
+          tar -czf "manyacg-${VERSION}-linux-amd64-dynamic.tar.gz" -C ./output manyacg
+          sha256sum "manyacg-${VERSION}-linux-amd64-dynamic.tar.gz" > "manyacg-${VERSION}-linux-amd64-dynamic.tar.gz.sha256"
+
+      - name: Upload dynamic release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.VERSION }}
+          files: |
+            manyacg-${VERSION}-linux-amd64-dynamic.tar.gz
+            manyacg-${VERSION}-linux-amd64-dynamic.tar.gz.sha256
+
   cross-compile:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }} Binaries
     needs: create-release

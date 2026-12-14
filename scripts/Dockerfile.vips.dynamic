@@ -1,0 +1,44 @@
+#
+# Dynamic ManyACG build (linux/amd64, Debian 13 trixie / glibc + libvips 8.16):
+# links dynamically against system glibc and libvips42t64 so both libvips
+# image compression and onnxruntime_purego (dlopen) work together.
+#
+# Runtime requirements on Debian 13 (trixie):
+#   apt-get install -y --no-install-recommends \
+#     libvips42t64 libheif-plugin-dav1d libheif-plugin-aomenc
+#
+FROM golang:1.27-trixie AS vips-dynamic-build
+
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
+
+ARG BUILD_AT
+ARG BUILT_AT=${BUILD_AT}
+ARG GIT_COMMIT
+ARG VERSION
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      pkg-config libvips-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+RUN set -eux; \
+    builtAt="${BUILT_AT:-$(date +'%F %T %z')}"; \
+    gitCommit="${GIT_COMMIT:-$(git log --pretty=format:%h -1 2>/dev/null || echo unknown)}"; \
+    version="${VERSION:-$(git describe --abbrev=0 --tags 2>/dev/null || echo dev)}"; \
+    versionFlags="-X 'github.com/krau/ManyACG/internal/common/version.BuildTime=${builtAt}' \
+-X 'github.com/krau/ManyACG/internal/common/version.Commit=${gitCommit}' \
+-X 'github.com/krau/ManyACG/internal/common/version.Version=${version}'"; \
+    CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+    go build -tags vips \
+        -ldflags "-s -w ${versionFlags}" \
+        -o manyacg
+
+# ---------------------------------------------------------------------------
+FROM scratch AS exporter
+COPY --from=vips-dynamic-build /src/manyacg /manyacg
