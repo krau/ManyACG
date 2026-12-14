@@ -45,6 +45,7 @@ ManyACG 是为收集与整理二次元插画作品而生的项目, 目前主要�
 - 以 Telegram 所接受的最高质量发送图片
 - 支持动图和视频
 - 基于 AI 的图片标签生成 -> [konatagger](https://github.com/krau/konatagger)
+- 基于~~自研~~ yolo 模型的人物与部位目标检测 -> [anime-body-part-yolo26m](https://huggingface.co/krau/anime-body-part-yolo26m)
 - 集成 [MeiliSearch](https://www.meilisearch.com/) , 支持混合搜索与相似作品检索.
 - 轻量, 原生跨平台, 部署简单
 
@@ -139,6 +140,41 @@ WantedBy=multi-user.target
 ```bash
 systemctl enable --now manyacg
 ```
+
+### 启用目标检测 (可选)
+
+ManyACG 支持使用 [krau/anime-body-part-yolo26m](https://huggingface.co/krau/anime-body-part-yolo26m) ONNX 模型对二次元插画进行人物与身体部位目标检测 (共 16 类).
+
+> [!NOTE]
+> 目标检测通过动态加载 ONNX Runtime 运行, Linux 静态构建 (`musl`) 不支持动态加载. 若需同时使用 `libvips` 与目标检测, 请在 Release 页面下载 `*-dynamic.tar.gz` 版本 (需系统安装 `libvips`).
+
+1. 从 [Hugging Face](https://huggingface.co/krau/anime-body-part-yolo26m) 下载 ONNX 模型, 保存为 `./models/vision/manyacg/model.onnx` (或自定义路径).
+2. 从 [ONNX Runtime Releases](https://github.com/microsoft/onnxruntime/releases) 下载对应平台的动态库 (`libonnxruntime.so` / `onnxruntime.dll` / `libonnxruntime.dylib`).
+3. 在 `config.toml` 中启用 `[vision]`:
+
+```toml
+[vision]
+enable = true
+runtime_path = "/path/to/libonnxruntime.so" # ONNX Runtime 动态库路径
+execution_provider = "cpu" # cpu 或 cuda
+intra_op_threads = 2
+idle_unload_seconds = 600 # 空闲自动卸载模型释放内存, 0 为不卸载
+
+[vision.manyacg]
+model_path = "./models/vision/manyacg/model.onnx"
+```
+
+4. 验证模型与测试推理:
+
+```bash
+# 检查 ONNX Runtime 与模型是否正常加载
+./manyacg vision check
+
+# 对单张本地图片运行推理, 输出 JSON 与可视化框图
+./manyacg vision infer /path/to/image.jpg
+```
+
+启用后 ManyACG 会在后台自动完成存量与新入库图片的检测, 管理员也可以在 Telegram Bot 中发送 `/vision` (附带或回复图片) 实时测试效果.
 
 ---
 
