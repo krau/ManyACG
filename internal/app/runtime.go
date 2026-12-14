@@ -19,6 +19,8 @@ import (
 	"github.com/krau/ManyACG/internal/infra/source"
 	"github.com/krau/ManyACG/internal/infra/storage"
 	"github.com/krau/ManyACG/internal/infra/tagging"
+	"github.com/krau/ManyACG/internal/infra/vision"
+	"github.com/krau/ManyACG/internal/infra/visionqueue"
 	"github.com/krau/ManyACG/internal/interface/rest"
 	restcommon "github.com/krau/ManyACG/internal/interface/rest/common"
 	"github.com/krau/ManyACG/internal/interface/scheduler"
@@ -69,8 +71,8 @@ func NewRuntime(ctx context.Context, cfg runtimecfg.Config) (*Runtime, error) {
 	}
 	mainNode := cfg.App.IsMain()
 	botEnabled := mainNode && !cfg.Telegram.Disable
-	if !cfg.Rest.Enable && !botEnabled && cfg.Internal.Gateway.Addr == "" && cfg.Internal.Agent.Gateway == "" {
-		return nil, fmt.Errorf("no interfaces enabled: enable REST, Telegram, the internal gateway or an internal agent")
+	if !cfg.Rest.Enable && !botEnabled && !cfg.Vision.Enable && cfg.Internal.Gateway.Addr == "" && cfg.Internal.Agent.Gateway == "" {
+		return nil, fmt.Errorf("no interfaces enabled: enable REST, Telegram, object detection, the internal gateway or an internal agent")
 	}
 	// 清理上次异常退出(如被强杀)残留在缓存目录的临时文件
 	if removed, err := osutil.RemoveStaleTempFiles(cfg.Storage.CacheDir, time.Hour); err != nil {
@@ -132,8 +134,33 @@ func NewRuntime(ctx context.Context, cfg runtimecfg.Config) (*Runtime, error) {
 		}
 	}
 
+	var (
+		visionEngine vision.Engine
+		visionQueue  *visionqueue.Queue
+	)
+	if mainNode {
+		visionEngine, err = vision.Init(ctx, cfg.Vision)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("initialize object detection: %w", err), closer())
+		}
+		if visionEngine.Enabled() {
+			visionQueue = visionqueue.New()
+			log.Info("object detection enabled",
+				"pipeline", visionEngine.PipelineVersion(),
+				"model_path", cfg.Vision.ManyACG.ModelPath,
+			)
+			oldCloser := closer
+			closer = func() error {
+				visionQueue.Close()
+				return errors.Join(visionEngine.Close(), oldCloser())
+			}
+		}
+	} else {
+		visionEngine = vision.Disabled()
+	}
+
 	var artworkBus *eventbus.EventBus[*dtoArtworkEventItem]
-	needBus := indexer != nil || (eng != nil && eng.Enabled())
+	needBus := indexer != nil || (eng != nil && eng.Enabled()) || visionEngine.Enabled()
 	if needBus {
 		artworkBus = eventbus.New[*dtoArtworkEventItem]()
 		if indexer != nil {
@@ -152,6 +179,8 @@ func NewRuntime(ctx context.Context, cfg runtimecfg.Config) (*Runtime, error) {
 		service.WithIndexer(indexer),
 		service.WithArtworkFetcher(resources.Dispatcher),
 		service.WithDownloader(resources.Dispatcher),
+		service.WithVision(visionEngine, cfg.Vision.MaxSourcePixels),
+		service.WithVisionQueue(visionQueue),
 	}
 	if mainNode {
 		servOpts = append(servOpts, service.WithSourcePollers(source.Pollers()))
@@ -167,6 +196,7 @@ func NewRuntime(ctx context.Context, cfg runtimecfg.Config) (*Runtime, error) {
 	)
 	if artworkBus != nil {
 		registerArtworkEventImseekHandlers(ctx, artworkBus, serv)
+		registerArtworkEventVisionHandlers(ctx, artworkBus, serv)
 	}
 
 	if mainNode {
@@ -200,6 +230,9 @@ func (r *Runtime) Start(ctx context.Context, stop func()) error {
 	}
 	if r.internalAgent != nil {
 		r.goInterface(func() { r.internalAgent.Run(ctx) })
+	}
+	if r.cfg.App.IsMain() && r.service != nil && r.service.VisionEnabled() {
+		r.goInterface(func() { StartVisionWorker(ctx, r.cfg.Vision, r.service) })
 	}
 	var bot restcommon.TelegramBot
 	if botEnabled {

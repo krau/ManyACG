@@ -1,0 +1,47 @@
+# Object-detection image for linux/amd64. The standard Dockerfile remains the
+# CGO-free build for other targets.
+FROM golang:1.27 AS builder
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends git bash ca-certificates curl && rm -rf /var/lib/apt/lists/*
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+ARG BUILT_AT
+ARG GIT_COMMIT
+ARG VERSION
+ARG ONNXRUNTIME_VERSION=1.28.3
+
+RUN curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}.tgz" \
+      -o /tmp/onnxruntime.tgz && \
+    tar --no-same-owner -xzf /tmp/onnxruntime.tgz -C /tmp && \
+    cp "/tmp/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}/lib/libonnxruntime.so.${ONNXRUNTIME_VERSION}" /tmp/libonnxruntime.so
+
+RUN builtAt=${BUILT_AT:-$(date +'%F %T %z')} && \
+    gitCommit=${GIT_COMMIT:-$(git log --pretty=format:"%h" -1)} && \
+    version=${VERSION:-$(git describe --abbrev=0 --tags)} && \
+    ldflags="\
+    -w -s \
+    -X 'github.com/krau/ManyACG/internal/common/version.BuildTime=$builtAt' \
+    -X 'github.com/krau/ManyACG/internal/common/version.Commit=$gitCommit' \
+    -X 'github.com/krau/ManyACG/internal/common/version.Version=$version'\
+    " && \
+    CGO_ENABLED=0 go build -tags nodynamic -ldflags "$ldflags" -o manyacg
+
+FROM debian:bookworm-slim
+WORKDIR /opt/manyacg/
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash ca-certificates ffmpeg libgomp1 libstdc++6 && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /app/manyacg .
+COPY --from=builder /tmp/libonnxruntime.so /opt/manyacg/lib/libonnxruntime.so
+RUN ln -s libonnxruntime.so /opt/manyacg/lib/onnxruntime_amd64.so
+
+ENV MANYACG_VISION_MANYACG_MODEL_PATH=/opt/manyacg/models/vision/manyacg/model.onnx
+
+ENTRYPOINT ["./manyacg"]

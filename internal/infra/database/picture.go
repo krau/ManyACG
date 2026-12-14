@@ -23,16 +23,21 @@ func (d *DB) GetPictureByID(ctx context.Context, id ouid.OUID) (*entity.Picture,
 	return &pic, nil
 }
 
-// 在数据库删除单张图片, 不做任何额外操作
+// DeletePictureByID removes a picture and its vision data in one transaction.
 func (d *DB) DeletePictureByID(ctx context.Context, id ouid.OUID) error {
-	n, err := gorm.G[entity.Picture](d.db).Where("id = ?", id).Delete(ctx)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return gorm.ErrRecordNotFound
-	}
-	return nil
+	return d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := deleteVisionRowsForPictures(tx, []ouid.OUID{id}); err != nil {
+			return err
+		}
+		res := tx.Where("id = ?", id).Delete(&entity.Picture{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
 }
 
 func (d *DB) ReorderArtworkPicturesByID(ctx context.Context, artworkID ouid.OUID) error {

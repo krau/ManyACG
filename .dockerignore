@@ -4,6 +4,8 @@ downloads/
 .github/
 geoip.mmdb
 .venv/
+models/
+lib/
 frontend/
 .codegraph/
 data/

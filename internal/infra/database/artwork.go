@@ -100,29 +100,51 @@ func (d *DB) GetArtworkByURL(ctx context.Context, url string) (*entity.Artwork, 
 }
 
 func (d *DB) DeleteArtworkByID(ctx context.Context, id ouid.OUID) error {
-	n, err := gorm.G[entity.Artwork](d.db).
-		Where("id = ?", id).
-		Delete(ctx)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return gorm.ErrRecordNotFound
-	}
-	return nil
+	return d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var pictureIDs []ouid.OUID
+		if err := tx.Model(&entity.Picture{}).
+			Where("artwork_id = ?", id).
+			Pluck("id", &pictureIDs).Error; err != nil {
+			return err
+		}
+		if err := deleteVisionRowsForPictures(tx, pictureIDs); err != nil {
+			return err
+		}
+		res := tx.Where("id = ?", id).Delete(&entity.Artwork{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
 }
 
 func (d *DB) DeleteArtworkByURL(ctx context.Context, url string) error {
-	n, err := gorm.G[entity.Artwork](d.db).
-		Where("source_url = ?", url).
-		Delete(ctx)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return gorm.ErrRecordNotFound
-	}
-	return nil
+	return d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var artwork entity.Artwork
+		if err := tx.Select("id").Where("source_url = ?", url).First(&artwork).Error; err != nil {
+			return err
+		}
+		var pictureIDs []ouid.OUID
+		if err := tx.Model(&entity.Picture{}).
+			Where("artwork_id = ?", artwork.ID).
+			Pluck("id", &pictureIDs).Error; err != nil {
+			return err
+		}
+		if err := deleteVisionRowsForPictures(tx, pictureIDs); err != nil {
+			return err
+		}
+		res := tx.Where("id = ?", artwork.ID).Delete(&entity.Artwork{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
 }
 
 // UpdateArtwork updates non-zero fields in the patch.

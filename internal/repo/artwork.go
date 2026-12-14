@@ -358,6 +358,10 @@ func (r *WithArtworkEventImpl) Picture() Picture {
 	return r.inner.Picture()
 }
 
+func (r *WithArtworkEventImpl) Vision() Vision {
+	return r.inner.Vision()
+}
+
 // Ugoira implements Repositories.
 func (r *WithArtworkEventImpl) Ugoira() Ugoira {
 	return r.inner.Ugoira()
@@ -399,6 +403,8 @@ func (t *txReposWithRecorder) Artwork() Artwork {
 func (t *txReposWithRecorder) Tag() Tag { return t.inner.Tag() }
 
 func (t *txReposWithRecorder) Picture() Picture { return t.inner.Picture() }
+
+func (t *txReposWithRecorder) Vision() Vision { return t.inner.Vision() }
 
 func (t *txReposWithRecorder) Ugoira() Ugoira { return t.inner.Ugoira() }
 

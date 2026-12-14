@@ -42,6 +42,11 @@ func (d *DB) Picture() repo.Picture {
 	return d
 }
 
+// Vision implements repo.Repositories.
+func (d *DB) Vision() repo.Vision {
+	return d
+}
+
 func (d *DB) Ugoira() repo.Ugoira {
 	return d
 }

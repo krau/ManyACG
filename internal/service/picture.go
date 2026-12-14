@@ -77,6 +77,9 @@ func (s *Service) DeletePictureByID(ctx context.Context, id ouid.OUID) error {
 		}
 		return nil
 	})
+	if err == nil {
+		s.CancelVisionPictures([]ouid.OUID{id})
+	}
 	return err
 }
 

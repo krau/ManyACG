@@ -33,6 +33,7 @@ func Register(router fiber.Router, cfg runtimecfg.RestConfig, app runtimecfg.App
 	artworkGroup.Get("/:id", HandleGetArtworkByID)
 
 	pictureGroup := router.Group("/picture")
+	pictureGroup.Get("/objects/:id", HandleGetPictureObjects)
 	pictureGroup.Get("/file/:size/:id", NewSizedPictureFileHandler(app.IsMain()))
 	pictureGroup.Get("/file/:id", HandleGetPictureFileByID)
 	pictureGroup.Get("/random", HandleGetRandomPicture)
