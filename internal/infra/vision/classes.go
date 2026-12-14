@@ -72,3 +72,17 @@ func ClassMaskByLabels(labels []string) (uint32, error) {
 	}
 	return mask, nil
 }
+
+// LabelsForClassMask decodes a 32-bit class bitmask into canonical class labels.
+func LabelsForClassMask(mask uint32) []string {
+	if mask == 0 {
+		return []string{}
+	}
+	labels := make([]string, 0, 8)
+	for _, c := range unifiedClasses {
+		if mask&(1<<c.ID) != 0 {
+			labels = append(labels, c.Label)
+		}
+	}
+	return labels
+}

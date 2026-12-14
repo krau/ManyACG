@@ -30,6 +30,6 @@ func HandleGetPictureObjects(ctx fiber.Ctx) error {
 		return err
 	}
 	return ctx.JSON(common.NewSuccess(
-		pictureAnnotationsResponse(picture, sets[id], true, true),
+		pictureObjectsResponse(picture, sets[id]),
 	))
 }

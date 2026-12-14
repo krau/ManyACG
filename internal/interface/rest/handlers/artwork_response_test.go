@@ -4,106 +4,95 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/krau/ManyACG/internal/model/dto"
 	"github.com/krau/ManyACG/internal/model/entity"
 )
 
-func TestPictureAnnotationsResponseHasCompactCoordinatesAndCounts(t *testing.T) {
-	picture := &entity.Picture{Width: 1000, Height: 500}
+func TestPictureAnnotationsResponseOmitsInternalFields(t *testing.T) {
 	visionResult := &entity.PictureVisionResult{
-		PipelineVersion:   "objects-test",
-		Model:             "yolo26m-class16@test",
+		PipelineVersion:   "objects-internal",
+		Model:             "yolo26m-class16@secret",
 		ImageWidth:        1000,
 		ImageHeight:       500,
-		ObjectCount:       1,
+		ObjectCount:       2,
 		SubjectCount:      1,
-		UnassignedCount:   0,
-		AnalyzedAt:        time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC),
+		UnassignedCount:   1,
+		ClassMask:         entity.ClassMaskForIDs(0, 15),
 		SourceFingerprint: "phash-test",
 	}
-	object := entity.CompactVisionObject{
-		ClassID:      15, // foot
-		SubjectIndex: 0,
-		Confidence:   0.8,
-		X1:           0.1,
-		Y1:           0.2,
-		X2:           0.3,
-		Y2:           0.4,
+	objects := []entity.CompactVisionObject{
+		{ClassID: 0, SubjectIndex: 0, Confidence: 0.9, X1: 0.1, Y1: 0.2, X2: 0.5, Y2: 0.8},
+		{ClassID: 15, SubjectIndex: -1, Confidence: 0.8, X1: 0.1, Y1: 0.8, X2: 0.3, Y2: 0.95},
 	}
-	response := pictureAnnotationsResponse(picture, &dto.PictureObjectSet{
+	response := pictureAnnotationsResponse(&dto.PictureObjectSet{
 		Result:  visionResult,
-		Objects: []entity.CompactVisionObject{object},
-	}, true, true)
+		Objects: objects,
+	})
 	if response == nil {
-		t.Fatal("expected non-nil response")
+		t.Fatal("expected non-nil annotations")
 	}
-	if response.Status != "succeeded" || response.Model != "yolo26m-class16@test" {
-		t.Fatalf("unexpected annotation metadata: %+v", response)
+	if response.Total != 2 || response.Subjects != 1 || len(response.Objects) != 2 {
+		t.Fatalf("unexpected annotations summary: %+v", response)
 	}
-	if response.PipelineVersion != "objects-test" || response.AnalyzedAt == nil {
-		t.Fatalf("unexpected result metadata: %+v", response)
+	if len(response.Labels) != 2 || response.Labels[0] != "person" || response.Labels[1] != "foot" {
+		t.Fatalf("unexpected labels: %v", response.Labels)
 	}
-	if !response.ObjectsIncluded || response.Objects == nil || len(*response.Objects) != 1 {
-		t.Fatalf("objects were not included: %+v", response)
+	if response.Objects[0].Subject == nil || *response.Objects[0].Subject != 0 {
+		t.Fatalf("expected subject=0 on assigned object: %+v", response.Objects[0])
 	}
-	if response.Counts.Total != 1 || response.Counts.SubjectCount != 1 ||
-		response.Counts.ByLabel["foot"] != 1 {
-		t.Fatalf("unexpected counts: %+v", response.Counts)
+	if response.Objects[1].Subject != nil {
+		t.Fatalf("expected nil subject on unassigned object: %+v", response.Objects[1])
 	}
-	gotObj := (*response.Objects)[0]
-	if gotObj.ClassID != 15 || gotObj.Label != "foot" || gotObj.DisplayName != "Foot" {
-		t.Fatalf("unexpected object class: %+v", gotObj)
+	if response.Objects[0].BBox != [4]float32{0.1, 0.2, 0.5, 0.8} {
+		t.Fatalf("unexpected bbox: %+v", response.Objects[0].BBox)
 	}
-	if gotObj.BBox != [4]float32{0.1, 0.2, 0.3, 0.4} {
-		t.Fatalf("unexpected bbox: %+v", gotObj.BBox)
-	}
-}
 
-func TestPictureAnnotationsSummaryAndJobState(t *testing.T) {
-	picture := &entity.Picture{Width: 1000, Height: 500}
-	visionResult := &entity.PictureVisionResult{
-		PipelineVersion: "objects-old",
-		ImageWidth:      1000,
-		ImageHeight:     500,
-		ObjectCount:     2,
-		SubjectCount:    1,
-		AnalyzedAt:      time.Now(),
-	}
-	response := pictureAnnotationsResponse(picture, &dto.PictureObjectSet{
-		Task:   &dto.VisionTaskStatus{Status: "pending", Attempts: 1},
-		Result: visionResult,
-	}, false, true)
-	if response == nil || response.Status != "pending" || response.PipelineVersion != "objects-old" {
-		t.Fatalf("unexpected pending response: %+v", response)
-	}
-	if response.ObjectsIncluded || response.Objects != nil {
-		t.Fatalf("summary unexpectedly included objects: %+v", response)
-	}
-	if response.Counts.Total != 2 || response.Counts.SubjectCount != 1 {
-		t.Fatalf("summary counts = %+v", response.Counts)
-	}
 	encoded, err := json.Marshal(response)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(encoded), `"objects"`) || strings.Contains(string(encoded), `"by_label"`) {
-		t.Fatalf("summary unexpectedly contained objects or by_label: %s", encoded)
+	raw := string(encoded)
+	for _, forbidden := range []string{
+		"pipeline_version", "model", "status", "analyzed_at",
+		"width", "height", "unassigned_count", "objects_included",
+		"class_id", "display_name",
+	} {
+		if strings.Contains(raw, `"`+forbidden+`"`) {
+			t.Fatalf("annotations leaked internal/duplicate field %q: %s", forbidden, raw)
+		}
 	}
 
-	// Unprocessed summary returns nil so annotations can be omitted in list responses.
-	if got := pictureAnnotationsResponse(picture, nil, false, true); got != nil {
-		t.Fatalf("unprocessed summary should be nil, got %+v", got)
+	// Unprocessed or nil returns nil so ResponsePicture omits annotations.
+	if got := pictureAnnotationsResponse(nil); got != nil {
+		t.Fatalf("expected nil for unprocessed picture, got %+v", got)
+	}
+	if got := pictureAnnotationsResponse(&dto.PictureObjectSet{Task: &dto.VisionTaskStatus{Status: "pending"}}); got != nil {
+		t.Fatalf("expected nil when only pending task exists, got %+v", got)
 	}
 }
 
-func TestPictureAnnotationsUnavailable(t *testing.T) {
-	response := pictureAnnotationsResponse(&entity.Picture{Width: 10, Height: 20}, nil, true, false)
-	if response == nil || response.Status != "unavailable" || response.ObjectsIncluded || response.Objects != nil {
-		t.Fatalf("unexpected unavailable response: %+v", response)
+func TestPictureObjectsResponseStandalone(t *testing.T) {
+	picture := &entity.Picture{Width: 1000, Height: 500}
+	unprocessed := pictureObjectsResponse(picture, nil)
+	if unprocessed.Width != 1000 || unprocessed.Height != 500 || unprocessed.Total != 0 ||
+		len(unprocessed.Labels) != 0 || len(unprocessed.Objects) != 0 {
+		t.Fatalf("unexpected unprocessed standalone response: %+v", unprocessed)
 	}
-	if response.Counts.ByLabel != nil {
-		t.Fatalf("unavailable breakdown map should be nil: %+v", response.Counts)
+
+	result := &entity.PictureVisionResult{
+		ImageWidth:   1000,
+		ImageHeight:  500,
+		ObjectCount:  1,
+		SubjectCount: 1,
+		ClassMask:    entity.ClassMaskForIDs(3),
+	}
+	got := pictureObjectsResponse(picture, &dto.PictureObjectSet{
+		Result:  result,
+		Objects: []entity.CompactVisionObject{{ClassID: 3, SubjectIndex: 0, Confidence: 0.95, X1: 0.2, Y1: 0.1, X2: 0.4, Y2: 0.3}},
+	})
+	if got.Width != 1000 || got.Height != 500 || got.Total != 1 || got.Subjects != 1 ||
+		len(got.Labels) != 1 || got.Labels[0] != "face" || len(got.Objects) != 1 {
+		t.Fatalf("unexpected standalone response: %+v", got)
 	}
 }

@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"math"
-	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/krau/ManyACG/internal/infra/config/runtimecfg"
@@ -52,51 +51,52 @@ type ResponsePicture struct {
 	Annotations *ResponsePictureAnnotations `json:"annotations,omitempty"`
 }
 
+// ResponsePictureAnnotations is embedded inside ResponsePicture only when
+// objects are explicitly requested (e.g. GET /artwork/:id?include_objects=true).
 type ResponsePictureAnnotations struct {
-	PipelineVersion string                   `json:"pipeline_version,omitempty"`
-	Model           string                   `json:"model,omitempty"`
-	Status          string                   `json:"status"`
-	AnalyzedAt      *string                  `json:"analyzed_at,omitempty"`
-	Width           uint                     `json:"width,omitempty"`
-	Height          uint                     `json:"height,omitempty"`
-	Counts          ResponseAnnotationCounts `json:"counts"`
-	ObjectsIncluded bool                     `json:"objects_included"`
-	Objects         *[]ResponseObject        `json:"objects,omitempty"`
+	Total    int              `json:"total"`
+	Subjects int              `json:"subjects"`
+	Labels   []string         `json:"labels"`
+	Objects  []ResponseObject `json:"objects"`
 }
 
-type ResponseAnnotationCounts struct {
-	Total           int            `json:"total"`
-	SubjectCount    int            `json:"subject_count"`
-	UnassignedCount int            `json:"unassigned_count"`
-	ByLabel         map[string]int `json:"by_label,omitempty"`
+// ResponsePictureObjects is returned by the standalone GET /picture/objects/:id
+// endpoint, including canonical image dimensions.
+type ResponsePictureObjects struct {
+	Width    uint             `json:"width"`
+	Height   uint             `json:"height"`
+	Total    int              `json:"total"`
+	Subjects int              `json:"subjects"`
+	Labels   []string         `json:"labels"`
+	Objects  []ResponseObject `json:"objects"`
 }
 
-// ResponseObject is the compact REST representation of a detected object.
+// ResponseObject is the public REST representation of a detected object.
 // BBox is [x1, y1, x2, y2] normalized to [0, 1].
 type ResponseObject struct {
-	ClassID      uint8      `json:"class_id"`
-	Label        string     `json:"label"`
-	DisplayName  string     `json:"display_name"`
-	SubjectIndex int        `json:"subject_index"`
-	Confidence   float32    `json:"confidence"`
-	BBox         [4]float32 `json:"bbox"`
+	Label      string     `json:"label"`
+	Subject    *int       `json:"subject,omitempty"`
+	Confidence float32    `json:"confidence"`
+	BBox       [4]float32 `json:"bbox"`
 }
 
 func artworksResponseFromEntity(ctx fiber.Ctx, artworks []*entity.Artwork, cfg runtimecfg.RestConfig,
 	serv *service.Service, includeObjects bool,
 ) ([]ResponseArtworkItem, error) {
-	pictureIDs := make([]ouid.OUID, 0)
-	for _, art := range artworks {
-		for _, picture := range art.Pictures {
-			pictureIDs = append(pictureIDs, picture.ID)
+	var objectSets map[ouid.OUID]*dto.PictureObjectSet
+	if includeObjects {
+		pictureIDs := make([]ouid.OUID, 0)
+		for _, art := range artworks {
+			for _, picture := range art.Pictures {
+				pictureIDs = append(pictureIDs, picture.ID)
+			}
 		}
-	}
-	visionAvailable := true
-	objectSets, err := serv.GetPictureObjectSets(ctx.RequestCtx(), pictureIDs, includeObjects)
-	if err != nil {
-		log.Warn("load picture annotations failed; returning unavailable summaries", "err", err)
-		visionAvailable = false
-		objectSets = map[ouid.OUID]*dto.PictureObjectSet{}
+		var err error
+		objectSets, err = serv.GetPictureObjectSets(ctx.RequestCtx(), pictureIDs, true)
+		if err != nil {
+			log.Warn("load picture annotations failed; omitting annotations", "err", err)
+			objectSets = nil
+		}
 	}
 	resp := make([]ResponseArtworkItem, 0, len(artworks))
 	for _, art := range artworks {
@@ -106,20 +106,22 @@ func artworksResponseFromEntity(ctx fiber.Ctx, artworks []*entity.Artwork, cfg r
 		pics := make([]ResponsePicture, 0, len(art.Pictures))
 		for _, pic := range art.Pictures {
 			thumb, regular := utils.PictureResponseUrl(ctx, pic, cfg)
+			var annotations *ResponsePictureAnnotations
+			if includeObjects && objectSets != nil {
+				annotations = pictureAnnotationsResponse(objectSets[pic.ID])
+			}
 			pics = append(pics, ResponsePicture{
-				ID:        pic.ID.Hex(),
-				Width:     pic.Width,
-				Height:    pic.Height,
-				Index:     pic.OrderIndex,
-				Hash:      pic.Phash,
-				ThumbHash: pic.ThumbHash,
-				FileName:  serv.PrettyFileName(art, pic),
-				MessageID: 0,
-				Thumbnail: thumb,
-				Regular:   regular,
-				Annotations: pictureAnnotationsResponse(
-					pic, objectSets[pic.ID], includeObjects, visionAvailable,
-				),
+				ID:          pic.ID.Hex(),
+				Width:       pic.Width,
+				Height:      pic.Height,
+				Index:       pic.OrderIndex,
+				Hash:        pic.Phash,
+				ThumbHash:   pic.ThumbHash,
+				FileName:    serv.PrettyFileName(art, pic),
+				MessageID:   0,
+				Thumbnail:   thumb,
+				Regular:     regular,
+				Annotations: annotations,
 			})
 		}
 		resp = append(resp, ResponseArtworkItem{
@@ -145,73 +147,59 @@ func artworksResponseFromEntity(ctx fiber.Ctx, artworks []*entity.Artwork, cfg r
 	return resp, nil
 }
 
-func pictureAnnotationsResponse(picture *entity.Picture, set *dto.PictureObjectSet,
-	includeObjects, available bool,
-) *ResponsePictureAnnotations {
-	if !available {
-		return &ResponsePictureAnnotations{
-			Status: "unavailable",
-			Width:  picture.Width,
-			Height: picture.Height,
-		}
+func pictureAnnotationsResponse(set *dto.PictureObjectSet) *ResponsePictureAnnotations {
+	if set == nil || set.Result == nil {
+		return nil
 	}
-	if set == nil {
-		if !includeObjects {
-			return nil
-		}
-		empty := []ResponseObject{}
-		return &ResponsePictureAnnotations{
-			Status:          "unprocessed",
-			Width:           picture.Width,
-			Height:          picture.Height,
-			ObjectsIncluded: true,
-			Objects:         &empty,
-			Counts: ResponseAnnotationCounts{
-				ByLabel: map[string]int{},
-			},
-		}
+	objects, labels := buildResponseObjects(set.Result, set.Objects)
+	return &ResponsePictureAnnotations{
+		Total:    int(set.Result.ObjectCount),
+		Subjects: int(set.Result.SubjectCount),
+		Labels:   labels,
+		Objects:  objects,
 	}
-	response := &ResponsePictureAnnotations{
-		Status: "unprocessed",
-		Width:  picture.Width,
-		Height: picture.Height,
+}
+
+func pictureObjectsResponse(picture *entity.Picture, set *dto.PictureObjectSet) ResponsePictureObjects {
+	response := ResponsePictureObjects{
+		Width:   picture.Width,
+		Height:  picture.Height,
+		Labels:  []string{},
+		Objects: []ResponseObject{},
 	}
-	if set.Result != nil {
-		response.PipelineVersion = set.Result.PipelineVersion
-		response.Model = set.Result.Model
-		if set.Result.ImageWidth > 0 && set.Result.ImageHeight > 0 {
-			response.Width = set.Result.ImageWidth
-			response.Height = set.Result.ImageHeight
-		}
-		if !set.Result.AnalyzedAt.IsZero() {
-			analyzedAt := set.Result.AnalyzedAt.Format(time.RFC3339)
-			response.AnalyzedAt = &analyzedAt
-		}
-		response.Counts.Total = int(set.Result.ObjectCount)
-		response.Counts.SubjectCount = int(set.Result.SubjectCount)
-		response.Counts.UnassignedCount = int(set.Result.UnassignedCount)
-	}
-	switch {
-	case set.Task != nil:
-		response.Status = set.Task.Status
-	case set.Result != nil:
-		response.Status = "succeeded"
-	}
-	if !includeObjects {
+	if set == nil || set.Result == nil {
 		return response
 	}
+	if set.Result.ImageWidth > 0 && set.Result.ImageHeight > 0 {
+		response.Width = set.Result.ImageWidth
+		response.Height = set.Result.ImageHeight
+	}
+	objects, labels := buildResponseObjects(set.Result, set.Objects)
+	response.Total = int(set.Result.ObjectCount)
+	response.Subjects = int(set.Result.SubjectCount)
+	response.Labels = labels
+	response.Objects = objects
+	return response
+}
 
-	response.ObjectsIncluded = true
-	byLabel := make(map[string]int, 8)
-	responseObjects := make([]ResponseObject, len(set.Objects))
-	for i, object := range set.Objects {
-		label, displayName := vision.ClassMeta(object.ClassID)
+func buildResponseObjects(result *entity.PictureVisionResult, objects []entity.CompactVisionObject) ([]ResponseObject, []string) {
+	mask := result.ClassMask
+	if mask == 0 && len(objects) > 0 {
+		mask = entity.ComputeClassMask(objects)
+	}
+	labels := vision.LabelsForClassMask(mask)
+	responseObjects := make([]ResponseObject, len(objects))
+	for i, object := range objects {
+		label, _ := vision.ClassMeta(object.ClassID)
+		var subject *int
+		if object.SubjectIndex >= 0 {
+			s := int(object.SubjectIndex)
+			subject = &s
+		}
 		responseObjects[i] = ResponseObject{
-			ClassID:      object.ClassID,
-			Label:        label,
-			DisplayName:  displayName,
-			SubjectIndex: int(object.SubjectIndex),
-			Confidence:   roundFloat32(object.Confidence, 1e4),
+			Label:      label,
+			Subject:    subject,
+			Confidence: roundFloat32(object.Confidence, 1e4),
 			BBox: [4]float32{
 				roundFloat32(object.X1, 1e4),
 				roundFloat32(object.Y1, 1e4),
@@ -219,11 +207,8 @@ func pictureAnnotationsResponse(picture *entity.Picture, set *dto.PictureObjectS
 				roundFloat32(object.Y2, 1e4),
 			},
 		}
-		byLabel[label]++
 	}
-	response.Objects = &responseObjects
-	response.Counts.ByLabel = byLabel
-	return response
+	return responseObjects, labels
 }
 
 func roundFloat32(value float32, scale float64) float32 {

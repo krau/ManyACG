@@ -105,7 +105,7 @@ func GetHandleListArtworks(cfg runtimecfg.RestConfig) fiber.Handler {
 		cacheKey := req.ID()
 		if cache != nil {
 			if cached, found := cache.Get(cacheKey); found {
-				return ctx.JSON(refreshCachedVisionSummaries(requestCtx, cached, serv))
+				return ctx.JSON(cached)
 			}
 		}
 
@@ -126,43 +126,6 @@ func GetHandleListArtworks(cfg runtimecfg.RestConfig) fiber.Handler {
 		}
 		return ctx.JSON(resp)
 	}
-}
-
-func refreshCachedVisionSummaries(ctx context.Context,
-	response common.Response[[]ResponseArtworkItem], serv *service.Service,
-) common.Response[[]ResponseArtworkItem] {
-	items := append([]ResponseArtworkItem(nil), response.Data...)
-	pictureIDs := make([]ouid.OUID, 0)
-	for i := range items {
-		items[i].Pictures = append([]ResponsePicture(nil), items[i].Pictures...)
-		for _, picture := range items[i].Pictures {
-			id, err := ouid.FromObjectIDHex(picture.ID)
-			if err == nil {
-				pictureIDs = append(pictureIDs, id)
-			}
-		}
-	}
-	sets, loadErr := serv.GetPictureObjectSets(ctx, pictureIDs, false)
-	if loadErr != nil {
-		log.Warn("refresh cached picture annotations failed", "err", loadErr)
-	}
-	for i := range items {
-		for j := range items[i].Pictures {
-			picture := &items[i].Pictures[j]
-			id, err := ouid.FromObjectIDHex(picture.ID)
-			if err != nil {
-				continue
-			}
-			picture.Annotations = pictureAnnotationsResponse(
-				&entity.Picture{Width: picture.Width, Height: picture.Height},
-				sets[id],
-				false,
-				loadErr == nil,
-			)
-		}
-	}
-	response.Data = items
-	return response
 }
 
 func listArtworks(ctx context.Context, serv *service.Service, req *RequestListArtworks) ([]*entity.Artwork, error) {
