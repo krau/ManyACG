@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"math"
+	"time"
 
 	_ "github.com/gen2brain/avif"
 	"github.com/krau/ManyACG/internal/infra/vision"
@@ -232,4 +235,109 @@ func (s *Service) BackfillVisionPictures(ctx context.Context, after ouid.OUID, l
 	}
 	s.visionQueue.EnqueueMany(queueSources)
 	return len(sources), next, nil
+}
+
+type VisionInspectObject struct {
+	ClassID      uint8      `json:"class_id"`
+	Label        string     `json:"label"`
+	DisplayName  string     `json:"display_name"`
+	SubjectIndex int        `json:"subject_index"`
+	Confidence   float32    `json:"confidence"`
+	BBox         [4]float32 `json:"bbox"`
+}
+
+type VisionInspectResult struct {
+	PipelineVersion string                `json:"pipeline_version"`
+	Model           string                `json:"model,omitempty"`
+	Width           int                   `json:"width"`
+	Height          int                   `json:"height"`
+	DurationMS      int64                 `json:"duration_ms"`
+	Total           int                   `json:"total"`
+	Subjects        int                   `json:"subjects"`
+	ByLabel         map[string]int        `json:"by_label"`
+	Objects         []VisionInspectObject `json:"objects"`
+	VisualJPEG      []byte                `json:"-"`
+}
+
+// InspectVisionImage runs object detection and renders a visualization JPEG
+// using the given vision engine without writing anything to the database.
+func InspectVisionImage(ctx context.Context, engine vision.Engine, img image.Image) (*VisionInspectResult, error) {
+	if engine == nil || !engine.Enabled() {
+		return nil, vision.ErrNotEnabled
+	}
+	started := time.Now()
+	detections, err := engine.Analyze(ctx, img)
+	if err != nil {
+		return nil, err
+	}
+	durationMS := time.Since(started).Milliseconds()
+
+	visualJPEG, err := vision.EncodeVisualizationJPEG(img, detections)
+	if err != nil {
+		return nil, fmt.Errorf("render visualization: %w", err)
+	}
+
+	subjects := make(map[int]struct{}, 4)
+	byLabel := make(map[string]int, 8)
+	objects := make([]VisionInspectObject, 0, len(detections))
+	model := ""
+	round4 := func(v float64) float32 {
+		return float32(math.Round(v*1e4) / 1e4)
+	}
+	for _, d := range detections {
+		if model == "" {
+			model = d.Model
+		}
+		if d.SubjectIndex >= 0 {
+			subjects[d.SubjectIndex] = struct{}{}
+		}
+		byLabel[d.Label]++
+		objects = append(objects, VisionInspectObject{
+			ClassID:      d.ClassID,
+			Label:        d.Label,
+			DisplayName:  d.DisplayName,
+			SubjectIndex: d.SubjectIndex,
+			Confidence:   round4(d.Confidence),
+			BBox: [4]float32{
+				round4(d.BBox.X1),
+				round4(d.BBox.Y1),
+				round4(d.BBox.X2),
+				round4(d.BBox.Y2),
+			},
+		})
+	}
+	bounds := img.Bounds()
+	return &VisionInspectResult{
+		PipelineVersion: engine.PipelineVersion(),
+		Model:           model,
+		Width:           bounds.Dx(),
+		Height:          bounds.Dy(),
+		DurationMS:      durationMS,
+		Total:           len(objects),
+		Subjects:        len(subjects),
+		ByLabel:         byLabel,
+		Objects:         objects,
+		VisualJPEG:      visualJPEG,
+	}, nil
+}
+
+// InspectVisionImageBytes decodes raw image bytes, runs inference, and renders
+// a bounding-box visualization JPEG.
+func (s *Service) InspectVisionImageBytes(ctx context.Context, data []byte) (*VisionInspectResult, error) {
+	if s.vision == nil || !s.vision.Enabled() {
+		return nil, vision.ErrNotEnabled
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("decode image config: %w", err)
+	}
+	if s.visionMaxSourcePixels > 0 &&
+		uint64(cfg.Width)*uint64(cfg.Height) > s.visionMaxSourcePixels {
+		return nil, fmt.Errorf("image is too large for object detection: %dx%d", cfg.Width, cfg.Height)
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("decode image: %w", err)
+	}
+	return InspectVisionImage(ctx, s.vision, img)
 }

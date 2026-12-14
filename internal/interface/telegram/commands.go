@@ -118,6 +118,10 @@ var (
 			Command:     "fixindex",
 			Description: "补全未索引的作品",
 		},
+		{
+			Command:     "vision",
+			Description: "测试图片目标检测并输出可视化与数据",
+		},
 	}
 )
 
