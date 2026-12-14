@@ -291,7 +291,6 @@ func loadConfig() Config {
 		"vision.manyacg.iou_threshold": 0.7,
 		"vision.manyacg.max_det":       300,
 		"vision.workers":               1,
-		"vision.rescan_interval":       600,
 		"vision.max_attempts":          5,
 		"vision.timeout_seconds":       120,
 		"vision.idle_unload_seconds":   600,

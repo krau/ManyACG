@@ -12,7 +12,6 @@ func validVisionConfig() VisionConfig {
 		Enable:           true,
 		Engine:           VisionEngineManyACG,
 		Workers:          1,
-		RescanInterval:   600,
 		TimeoutSeconds:   120,
 		MaxAttempts:      5,
 		IntraOpThreads:   1,

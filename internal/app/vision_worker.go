@@ -37,7 +37,9 @@ func StartVisionWorker(ctx context.Context, cfg runtimecfg.VisionConfig, serv *s
 	wait.Add(1)
 	go func() {
 		defer wait.Done()
-		runVisionScanner(ctx, cfg, serv)
+		if err := scanVisionPictures(ctx, cfg, serv); err != nil && ctx.Err() == nil {
+			log.Error("startup object detection backfill failed", "err", err)
+		}
 	}()
 
 	<-ctx.Done()
@@ -120,26 +122,6 @@ func processVisionJob(ctx context.Context, cfg runtimecfg.VisionConfig, serv *se
 		"objects", count,
 		"duration", time.Since(started),
 	)
-}
-
-func runVisionScanner(ctx context.Context, cfg runtimecfg.VisionConfig, serv *service.Service) {
-	interval := time.Duration(cfg.RescanInterval) * time.Second
-	scan := func() {
-		if err := scanVisionPictures(ctx, cfg, serv); err != nil && ctx.Err() == nil {
-			log.Error("backfill object detection jobs failed", "err", err)
-		}
-	}
-	scan()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			scan()
-		}
-	}
 }
 
 func scanVisionPictures(ctx context.Context, cfg runtimecfg.VisionConfig, serv *service.Service) error {

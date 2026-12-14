@@ -25,7 +25,6 @@ type VisionConfig struct {
 	PipelineVersion   string `toml:"pipeline_version" mapstructure:"pipeline_version" json:"pipeline_version" yaml:"pipeline_version"`
 
 	Workers           int    `toml:"workers" mapstructure:"workers" json:"workers" yaml:"workers"`
-	RescanInterval    uint   `toml:"rescan_interval" mapstructure:"rescan_interval" json:"rescan_interval" yaml:"rescan_interval"`
 	MaxAttempts       uint   `toml:"max_attempts" mapstructure:"max_attempts" json:"max_attempts" yaml:"max_attempts"`
 	TimeoutSeconds    uint   `toml:"timeout_seconds" mapstructure:"timeout_seconds" json:"timeout_seconds" yaml:"timeout_seconds"`
 	IdleUnloadSeconds uint   `toml:"idle_unload_seconds" mapstructure:"idle_unload_seconds" json:"idle_unload_seconds" yaml:"idle_unload_seconds"`
@@ -84,9 +83,6 @@ func (c VisionConfig) Validate() error {
 	}
 	if c.DeviceID < 0 {
 		return fmt.Errorf("vision.device_id must not be negative")
-	}
-	if c.RescanInterval == 0 {
-		return fmt.Errorf("vision.rescan_interval must be greater than 0")
 	}
 	if c.TimeoutSeconds == 0 {
 		return fmt.Errorf("vision.timeout_seconds must be greater than 0")
