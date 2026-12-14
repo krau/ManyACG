@@ -16,17 +16,13 @@ type Rect struct {
 }
 
 type Detection struct {
-	Detector     string
+	ClassID      uint8
 	Model        string
 	Label        string
-	Kind         string
 	DisplayName  string
-	Side         string
-	Exposure     string
 	SubjectIndex int
 	Confidence   float64
 	BBox         Rect
-	Attributes   map[string]any
 }
 
 type Engine interface {

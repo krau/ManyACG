@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"image"
 	"math"
-	"slices"
 	"sort"
 	"sync"
 
@@ -13,9 +12,11 @@ import (
 )
 
 type yoloDetector struct {
-	spec    modelSpec
-	session *ort.Session
-	runMu   sync.Mutex
+	spec     modelSpec
+	session  *ort.Session
+	runMu    sync.Mutex
+	canvas   *image.RGBA
+	inputBuf []float32
 }
 
 type yoloCandidate struct {
@@ -38,30 +39,30 @@ func newYOLODetector(engine *ort.Engine, spec modelSpec, modelPath string, sessi
 		session.Close()
 		return nil, fmt.Errorf("%s model has no input or output", spec.Detector)
 	}
-	return &yoloDetector{spec: spec, session: session}, nil
+	return &yoloDetector{
+		spec:     spec,
+		session:  session,
+		canvas:   image.NewRGBA(image.Rect(0, 0, spec.InputSize, spec.InputSize)),
+		inputBuf: make([]float32, 3*spec.InputSize*spec.InputSize),
+	}, nil
 }
 
 func (d *yoloDetector) Close() {
+	d.runMu.Lock()
+	defer d.runMu.Unlock()
 	if d.session != nil {
 		d.session.Close()
+		d.session = nil
 	}
+	d.canvas = nil
+	d.inputBuf = nil
 }
 
 func (d *yoloDetector) Detect(ctx context.Context, img image.Image) ([]Detection, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	input, transform, err := prepareLetterboxInput(img, d.spec.InputSize)
-	if err != nil {
-		return nil, err
-	}
-	defer input.Close()
-	shape, values, err := d.runAndRead(input)
-	if err != nil {
-		return nil, err
-	}
-	candidates, err := decodeManyACGOutput(values, shape, transform, d.spec.Labels,
-		d.spec.Threshold, d.spec.ClassThresholds, d.spec.IoUThreshold, d.spec.MaxDetections)
+	candidates, err := d.runAndDecode(img)
 	if err != nil {
 		return nil, err
 	}
@@ -69,21 +70,19 @@ func (d *yoloDetector) Detect(ctx context.Context, img image.Image) ([]Detection
 		return nil, err
 	}
 	width, height := img.Bounds().Dx(), img.Bounds().Dy()
+	modelVersion := d.spec.Version()
 	result := make([]Detection, 0, len(candidates))
 	for _, candidate := range candidates {
 		if candidate.classID < 0 || candidate.classID >= len(d.spec.Labels) {
 			continue
 		}
-		label := d.spec.Labels[candidate.classID]
-		kind, displayName, side, exposure := classifyManyACG(label)
+		classID := uint8(candidate.classID)
+		label, displayName := ClassMeta(classID)
 		result = append(result, Detection{
-			Detector:     d.spec.Detector,
-			Model:        d.spec.Version(),
+			ClassID:      classID,
+			Model:        modelVersion,
 			Label:        label,
-			Kind:         kind,
 			DisplayName:  displayName,
-			Side:         side,
-			Exposure:     exposure,
 			SubjectIndex: -1,
 			Confidence:   candidate.score,
 			BBox:         normalizeRect(candidate.rect, width, height),
@@ -92,22 +91,33 @@ func (d *yoloDetector) Detect(ctx context.Context, img image.Image) ([]Detection
 	return result, nil
 }
 
-func prepareLetterboxInput(img image.Image, size int) (*ort.Value, letterboxTransform, error) {
-	canvas, transform := letterboxRGBA(img, size)
-	inputData := rgbaToNCHW01(canvas)
-	input, err := ort.NewTensor([]int64{1, 3, int64(size), int64(size)}, inputData)
-	return input, transform, err
-}
-
-func (d *yoloDetector) runAndRead(input *ort.Value) ([]int64, []float32, error) {
-	// The purego bindings expose session output buffers that can be reused by a
-	// concurrent Run. Keep Run and the tensor copy under one per-session lock.
+// runAndDecode reuses the detector's NCHW input buffer and decodes the ONNX
+// output tensor directly inside runMu before releasing the C OrtValue,
+// avoiding both the 4.9 MB input allocation and the 672 KB output copy.
+func (d *yoloDetector) runAndDecode(img image.Image) ([]yoloCandidate, error) {
 	d.runMu.Lock()
 	defer d.runMu.Unlock()
 
+	if d.session == nil {
+		return nil, ErrNotEnabled
+	}
+	size := d.spec.InputSize
+	if d.canvas == nil || d.canvas.Bounds().Dx() != size || d.canvas.Bounds().Dy() != size {
+		d.canvas = image.NewRGBA(image.Rect(0, 0, size, size))
+	}
+	if len(d.inputBuf) != 3*size*size {
+		d.inputBuf = make([]float32, 3*size*size)
+	}
+	transform := fillLetterboxNCHW(img, size, d.canvas, d.inputBuf)
+	input, err := ort.NewTensor([]int64{1, 3, int64(size), int64(size)}, d.inputBuf)
+	if err != nil {
+		return nil, err
+	}
+	defer input.Close()
+
 	outputs, err := d.session.Run(map[string]*ort.Value{d.session.Inputs[0].Name: input})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer func() {
 		for _, output := range outputs {
@@ -116,17 +126,18 @@ func (d *yoloDetector) runAndRead(input *ort.Value) ([]int64, []float32, error) 
 	}()
 	output := outputs[d.session.Outputs[0].Name]
 	if output == nil {
-		return nil, nil, fmt.Errorf("%s model did not return %q", d.spec.Detector, d.session.Outputs[0].Name)
+		return nil, fmt.Errorf("%s model did not return %q", d.spec.Detector, d.session.Outputs[0].Name)
 	}
 	shape, err := output.GetShape()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	values, err := ort.GetTensorData[float32](output)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return slices.Clone(shape), slices.Clone(values), nil
+	return decodeManyACGOutput(values, shape, transform, d.spec.Labels,
+		d.spec.Threshold, d.spec.ClassThresholds, d.spec.IoUThreshold, d.spec.MaxDetections)
 }
 
 // decodeManyACGOutput decodes the raw Ultralytics-style output
@@ -149,22 +160,35 @@ func decodeManyACGOutput(values []float32, shape []int64, transform letterboxTra
 		return nil, fmt.Errorf("model output has %d values, expected at least %d", len(values), attributes*boxes)
 	}
 
-	candidates := make([]yoloCandidate, 0, 64)
+	var limits [len(unifiedClasses)]float32
+	for i, label := range labels {
+		if i >= len(limits) {
+			break
+		}
+		limit := threshold
+		if perClass, ok := classThresholds[label]; ok && perClass > 0 {
+			limit = perClass
+		}
+		limits[i] = float32(limit)
+	}
+
+	candidates := make([]yoloCandidate, 0, 32)
+	numClasses := len(labels)
 	for i := range boxes {
 		classID := 0
-		score := float64(values[4*boxes+i])
-		for classIndex := 1; classIndex < len(labels); classIndex++ {
-			candidateScore := float64(values[(4+classIndex)*boxes+i])
+		score := values[4*boxes+i]
+		for classIndex := 1; classIndex < numClasses; classIndex++ {
+			candidateScore := values[(4+classIndex)*boxes+i]
 			if candidateScore > score {
 				score = candidateScore
 				classID = classIndex
 			}
 		}
-		limit := threshold
-		if perClass, ok := classThresholds[labels[classID]]; ok && perClass > 0 {
-			limit = perClass
-		}
-		if score < limit {
+		if classID < len(limits) {
+			if score < limits[classID] {
+				continue
+			}
+		} else if float64(score) < threshold {
 			continue
 		}
 		centerX := float64(values[i])
@@ -181,7 +205,7 @@ func decodeManyACGOutput(values []float32, shape []int64, transform letterboxTra
 		if !validRect(rect) {
 			continue
 		}
-		candidates = append(candidates, yoloCandidate{rect: rect, score: score, classID: classID})
+		candidates = append(candidates, yoloCandidate{rect: rect, score: float64(score), classID: classID})
 	}
 	return nonMaximumSuppressionPerClass(candidates, iouThreshold, maxDet), nil
 }
@@ -190,19 +214,25 @@ func nonMaximumSuppressionPerClass(candidates []yoloCandidate, iouThreshold floa
 	if len(candidates) == 0 {
 		return []yoloCandidate{}
 	}
-	groups := make(map[int][]yoloCandidate, len(unifiedClasses))
+	var groups [len(unifiedClasses)][]yoloCandidate
 	for _, candidate := range candidates {
-		groups[candidate.classID] = append(groups[candidate.classID], candidate)
+		if candidate.classID >= 0 && candidate.classID < len(groups) {
+			groups[candidate.classID] = append(groups[candidate.classID], candidate)
+		}
 	}
 	kept := make([]yoloCandidate, 0, len(candidates))
-	for _, group := range groups {
-		sort.SliceStable(group, func(i, j int) bool {
-			if group[i].score != group[j].score {
-				return group[i].score > group[j].score
+	for i := range groups {
+		group := groups[i]
+		if len(group) == 0 {
+			continue
+		}
+		sort.SliceStable(group, func(a, b int) bool {
+			if group[a].score != group[b].score {
+				return group[a].score > group[b].score
 			}
-			return rectLess(group[i].rect, group[j].rect)
+			return rectLess(group[a].rect, group[b].rect)
 		})
-		selected := make([]yoloCandidate, 0, len(group))
+		selected := group[:0]
 		for _, candidate := range group {
 			suppressed := false
 			for _, keptCandidate := range selected {

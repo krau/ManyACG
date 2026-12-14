@@ -3,6 +3,7 @@ package vision
 import (
 	"image"
 	"image/color"
+	"math"
 	"testing"
 )
 
@@ -54,27 +55,46 @@ func TestLetterboxGeometryAndInverse(t *testing.T) {
 	}
 }
 
-func TestLetterboxRGBAFillsPaddingWith114(t *testing.T) {
+func TestFillLetterboxNCHWFillsPaddingWith114(t *testing.T) {
 	source := image.NewRGBA(image.Rect(0, 0, 320, 160))
 	for y := range 160 {
 		for x := range 320 {
 			source.Set(x, y, color.RGBA{R: 255, A: 255})
 		}
 	}
-	canvas, transform := letterboxRGBA(source, 640)
-	if canvas.Bounds() != image.Rect(0, 0, 640, 640) {
-		t.Fatalf("unexpected canvas bounds: %v", canvas.Bounds())
-	}
+	size := 640
+	plane := size * size
+	canvas := image.NewRGBA(image.Rect(0, 0, size, size))
+	dst := make([]float32, 3*plane)
+	transform := fillLetterboxNCHW(source, size, canvas, dst)
 	if transform.PadY != 160 || transform.NewHeight != 320 {
 		t.Fatalf("unexpected transform: %+v", transform)
 	}
-	padR, padG, padB, _ := canvas.At(0, 0).RGBA()
-	if padR>>8 != 114 || padG>>8 != 114 || padB>>8 != 114 {
-		t.Fatalf("padding pixel = (%d,%d,%d), want 114", padR>>8, padG>>8, padB>>8)
+	wantPad := float32(114) / 255
+	for c := range 3 {
+		if math.Abs(float64(dst[c*plane]-wantPad)) > 1e-5 {
+			t.Fatalf("padding channel %d = %v, want %v", c, dst[c*plane], wantPad)
+		}
 	}
-	r, g, b, _ := canvas.At(0, 160).RGBA()
-	if r>>8 < 250 || g>>8 > 5 || b>>8 > 5 {
-		t.Fatalf("content pixel = (%d,%d,%d), want red", r>>8, g>>8, b>>8)
+	contentIdx := 160 * size
+	if dst[contentIdx] < 0.98 || dst[plane+contentIdx] > 0.02 || dst[2*plane+contentIdx] > 0.02 {
+		t.Fatalf("content pixel = (%v,%v,%v), want red", dst[contentIdx], dst[plane+contentIdx], dst[2*plane+contentIdx])
+	}
+
+	// Verify transparent NRGBA pixels composite onto the 114-gray pad instead of leaking hidden RGB.
+	transparent := image.NewNRGBA(image.Rect(0, 0, 100, 100))
+	for y := range 100 {
+		for x := range 100 {
+			transparent.SetNRGBA(x, y, color.NRGBA{R: 255, G: 0, B: 0, A: 0})
+		}
+	}
+	fillLetterboxNCHW(transparent, size, canvas, dst)
+	center := 320*size + 320
+	if math.Abs(float64(dst[center]-wantPad)) > 1e-5 ||
+		math.Abs(float64(dst[plane+center]-wantPad)) > 1e-5 ||
+		math.Abs(float64(dst[2*plane+center]-wantPad)) > 1e-5 {
+		t.Fatalf("transparent pixel leaked hidden RGB: (%v,%v,%v), want %v",
+			dst[center], dst[plane+center], dst[2*plane+center], wantPad)
 	}
 }
 
@@ -124,17 +144,19 @@ func TestDecodeManyACGOutputAppliesClassThresholdsAndInverse(t *testing.T) {
 	}
 }
 
-func TestClassifyManyACGAllClasses(t *testing.T) {
-	wantDisplays := map[string]string{
-		"person": "Person", "halfbody": "Upper Body", "head": "Head", "face": "Face",
-		"eye": "Eye", "shoulder": "Shoulder", "armpit": "Armpit", "bust": "Bust",
-		"nipple": "Nipple", "belly": "Belly", "hand": "Hand", "hip": "Hip",
-		"buttocks": "Buttocks", "genitalia": "Genitalia", "anus": "Anus", "foot": "Foot",
+func TestClassMetaAllClasses(t *testing.T) {
+	wantDisplays := map[uint8][2]string{
+		0: {"person", "Person"}, 1: {"halfbody", "Upper Body"}, 2: {"head", "Head"},
+		3: {"face", "Face"}, 4: {"eye", "Eye"}, 5: {"shoulder", "Shoulder"},
+		6: {"armpit", "Armpit"}, 7: {"bust", "Bust"}, 8: {"nipple", "Nipple"},
+		9: {"belly", "Belly"}, 10: {"hand", "Hand"}, 11: {"hip", "Hip"},
+		12: {"buttocks", "Buttocks"}, 13: {"genitalia", "Genitalia"},
+		14: {"anus", "Anus"}, 15: {"foot", "Foot"},
 	}
-	for label, display := range wantDisplays {
-		kind, gotDisplay, side, exposure := classifyManyACG(label)
-		if kind != label || gotDisplay != display || side != "unknown" || exposure != "" {
-			t.Fatalf("classifyManyACG(%q) = %q %q %q %q", label, kind, gotDisplay, side, exposure)
+	for id, want := range wantDisplays {
+		label, display := ClassMeta(id)
+		if label != want[0] || display != want[1] {
+			t.Fatalf("ClassMeta(%d) = %q %q, want %q %q", id, label, display, want[0], want[1])
 		}
 	}
 }

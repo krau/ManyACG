@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/krau/ManyACG/internal/infra/config/runtimecfg"
@@ -27,6 +28,11 @@ var visionCheckCmd = &cobra.Command{
 		if !engine.Enabled() {
 			fmt.Println("object detection is disabled")
 			return nil
+		}
+		if warmer, ok := engine.(interface{ Warmup(context.Context) error }); ok {
+			if err := warmer.Warmup(cmd.Context()); err != nil {
+				return err
+			}
 		}
 		detectors := []string(nil)
 		if source, ok := engine.(interface{ LoadedDetectors() []string }); ok {

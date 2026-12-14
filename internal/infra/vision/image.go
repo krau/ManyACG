@@ -9,11 +9,9 @@ import (
 	xdraw "golang.org/x/image/draw"
 )
 
-func resizeBilinear(src image.Image, width, height int) *image.RGBA {
-	dst := image.NewRGBA(image.Rect(0, 0, width, height))
-	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Src, nil)
-	return dst
-}
+const inv255 = float32(1.0 / 255.0)
+
+var letterboxPadUniform = image.NewUniform(color.RGBA{R: 114, G: 114, B: 114, A: 255})
 
 type letterboxTransform struct {
 	Scale        float64
@@ -59,35 +57,44 @@ func (t letterboxTransform) mapRect(rect Rect) Rect {
 	}
 }
 
-func letterboxRGBA(img image.Image, size int) (*image.RGBA, letterboxTransform) {
+// fillLetterboxNCHW letterboxes img onto the reusable size x size RGBA canvas
+// with 114-gray padding (compositing alpha via Over) using xdraw.ApproxBiLinear,
+// then converts the canvas into NCHW float32 [0,1] in dst.
+func fillLetterboxNCHW(img image.Image, size int, canvas *image.RGBA, dst []float32) letterboxTransform {
 	bounds := img.Bounds()
 	transform := newLetterboxTransform(bounds.Dx(), bounds.Dy(), size)
-	canvas := image.NewRGBA(image.Rect(0, 0, size, size))
-	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(color.RGBA{R: 114, G: 114, B: 114, A: 255}), image.Point{}, draw.Src)
-	if transform.Scale <= 0 || transform.NewWidth <= 0 || transform.NewHeight <= 0 {
-		return canvas, transform
+	if canvas == nil || canvas.Bounds().Dx() != size || canvas.Bounds().Dy() != size {
+		canvas = image.NewRGBA(image.Rect(0, 0, size, size))
 	}
-	scaled := resizeBilinear(img, transform.NewWidth, transform.NewHeight)
-	draw.Draw(canvas, image.Rect(transform.PadX, transform.PadY,
-		transform.PadX+transform.NewWidth, transform.PadY+transform.NewHeight), scaled, image.Point{}, draw.Src)
-	return canvas, transform
+	draw.Draw(canvas, canvas.Bounds(), letterboxPadUniform, image.Point{}, draw.Src)
+	if transform.Scale > 0 && transform.NewWidth > 0 && transform.NewHeight > 0 {
+		dstRect := image.Rect(
+			transform.PadX,
+			transform.PadY,
+			transform.PadX+transform.NewWidth,
+			transform.PadY+transform.NewHeight,
+		)
+		xdraw.ApproxBiLinear.Scale(canvas, dstRect, img, bounds, xdraw.Over, nil)
+	}
+	rgbaToNCHW01Into(canvas, dst)
+	return transform
 }
 
-func rgbaToNCHW01(img *image.RGBA) []float32 {
+func rgbaToNCHW01Into(img *image.RGBA, dst []float32) {
 	width, height := img.Bounds().Dx(), img.Bounds().Dy()
 	plane := width * height
-	data := make([]float32, 3*plane)
-	for y := 0; y < height; y++ {
+	pix := img.Pix
+	for y := range height {
 		row := y * img.Stride
-		for x := 0; x < width; x++ {
+		dstRow := y * width
+		for x := range width {
 			offset := row + x*4
-			index := y*width + x
-			data[index] = float32(img.Pix[offset]) / 255
-			data[plane+index] = float32(img.Pix[offset+1]) / 255
-			data[2*plane+index] = float32(img.Pix[offset+2]) / 255
+			index := dstRow + x
+			dst[index] = float32(pix[offset]) * inv255
+			dst[plane+index] = float32(pix[offset+1]) * inv255
+			dst[2*plane+index] = float32(pix[offset+2]) * inv255
 		}
 	}
-	return data
 }
 
 func clipRect(rect Rect, width, height float64) Rect {

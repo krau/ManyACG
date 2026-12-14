@@ -1,12 +1,12 @@
 package vision
 
-type unifiedClass struct {
-	ID          int
+type UnifiedClass struct {
+	ID          uint8
 	Label       string
 	DisplayName string
 }
 
-var unifiedClasses = []unifiedClass{
+var unifiedClasses = [...]UnifiedClass{
 	{0, "person", "Person"},
 	{1, "halfbody", "Upper Body"},
 	{2, "head", "Head"},
@@ -25,8 +25,8 @@ var unifiedClasses = []unifiedClass{
 	{15, "foot", "Foot"},
 }
 
-var unifiedClassIndex = func() map[string]unifiedClass {
-	index := make(map[string]unifiedClass, len(unifiedClasses))
+var unifiedClassIndex = func() map[string]UnifiedClass {
+	index := make(map[string]UnifiedClass, len(unifiedClasses))
 	for _, class := range unifiedClasses {
 		index[class.Label] = class
 	}
@@ -41,10 +41,11 @@ func unifiedLabels() []string {
 	return labels
 }
 
-func classifyManyACG(label string) (kind, displayName, side, exposure string) {
-	class, ok := unifiedClassIndex[label]
-	if !ok {
-		return label, label, "unknown", ""
+// ClassMeta returns the label and display name for a unified class ID.
+func ClassMeta(id uint8) (label, displayName string) {
+	if int(id) < len(unifiedClasses) {
+		c := unifiedClasses[id]
+		return c.Label, c.DisplayName
 	}
-	return class.Label, class.DisplayName, "unknown", ""
+	return "unknown", "Unknown"
 }

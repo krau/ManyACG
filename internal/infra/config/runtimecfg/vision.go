@@ -24,13 +24,15 @@ type VisionConfig struct {
 	DeviceID          int    `toml:"device_id" mapstructure:"device_id" json:"device_id" yaml:"device_id"`
 	PipelineVersion   string `toml:"pipeline_version" mapstructure:"pipeline_version" json:"pipeline_version" yaml:"pipeline_version"`
 
-	Workers          int    `toml:"workers" mapstructure:"workers" json:"workers" yaml:"workers"`
-	RescanInterval   uint   `toml:"rescan_interval" mapstructure:"rescan_interval" json:"rescan_interval" yaml:"rescan_interval"`
-	MaxAttempts      uint   `toml:"max_attempts" mapstructure:"max_attempts" json:"max_attempts" yaml:"max_attempts"`
-	TimeoutSeconds   uint   `toml:"timeout_seconds" mapstructure:"timeout_seconds" json:"timeout_seconds" yaml:"timeout_seconds"`
-	MaxSourcePixels  uint64 `toml:"max_source_pixels" mapstructure:"max_source_pixels" json:"max_source_pixels" yaml:"max_source_pixels"`
-	IntraOpThreads   int    `toml:"intra_op_threads" mapstructure:"intra_op_threads" json:"intra_op_threads" yaml:"intra_op_threads"`
-	EnqueueBatchSize int    `toml:"enqueue_batch_size" mapstructure:"enqueue_batch_size" json:"enqueue_batch_size" yaml:"enqueue_batch_size"`
+	Workers           int    `toml:"workers" mapstructure:"workers" json:"workers" yaml:"workers"`
+	RescanInterval    uint   `toml:"rescan_interval" mapstructure:"rescan_interval" json:"rescan_interval" yaml:"rescan_interval"`
+	MaxAttempts       uint   `toml:"max_attempts" mapstructure:"max_attempts" json:"max_attempts" yaml:"max_attempts"`
+	TimeoutSeconds    uint   `toml:"timeout_seconds" mapstructure:"timeout_seconds" json:"timeout_seconds" yaml:"timeout_seconds"`
+	IdleUnloadSeconds uint   `toml:"idle_unload_seconds" mapstructure:"idle_unload_seconds" json:"idle_unload_seconds" yaml:"idle_unload_seconds"`
+	MaxSourcePixels   uint64 `toml:"max_source_pixels" mapstructure:"max_source_pixels" json:"max_source_pixels" yaml:"max_source_pixels"`
+	IntraOpThreads    int    `toml:"intra_op_threads" mapstructure:"intra_op_threads" json:"intra_op_threads" yaml:"intra_op_threads"`
+	CPUMemArena       bool   `toml:"cpu_mem_arena" mapstructure:"cpu_mem_arena" json:"cpu_mem_arena" yaml:"cpu_mem_arena"`
+	EnqueueBatchSize  int    `toml:"enqueue_batch_size" mapstructure:"enqueue_batch_size" json:"enqueue_batch_size" yaml:"enqueue_batch_size"`
 
 	ManyACG         VisionManyACGConfig `toml:"manyacg" mapstructure:"manyacg" json:"manyacg" yaml:"manyacg"`
 	ClassThresholds map[string]float64  `toml:"class_thresholds" mapstructure:"class_thresholds" json:"class_thresholds" yaml:"class_thresholds"`

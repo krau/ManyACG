@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	ort "github.com/getcharzp/onnxruntime_purego"
 	"github.com/krau/ManyACG/internal/infra/config/runtimecfg"
@@ -15,14 +17,25 @@ import (
 
 type manager struct {
 	pipelineVersion string
-	engine          *ort.Engine
-	detector        *yoloDetector
+	runtimePath     string
+	modelPath       string
+	spec            modelSpec
+	sessionConfig   detectorSessionConfig
+	idleUnload      time.Duration
+
+	mu        sync.Mutex
+	closed    bool
+	inFlight  int
+	engine    *ort.Engine
+	detector  *yoloDetector
+	idleTimer *time.Timer
 }
 
 type detectorSessionConfig struct {
 	intraOpThreads    int
 	executionProvider string
 	deviceID          int
+	cpuMemArena       bool
 }
 
 func newDetectorSessionOptions(engine *ort.Engine, cfg detectorSessionConfig) (*ort.SessionOptions, error) {
@@ -31,6 +44,10 @@ func newDetectorSessionOptions(engine *ort.Engine, cfg detectorSessionConfig) (*
 		return nil, err
 	}
 	if err := options.SetIntraOpNumThreads(cfg.intraOpThreads); err != nil {
+		options.Close()
+		return nil, err
+	}
+	if err := options.SetCPUMemArena(cfg.cpuMemArena); err != nil {
 		options.Close()
 		return nil, err
 	}
@@ -92,26 +109,112 @@ func Init(ctx context.Context, cfg runtimecfg.VisionConfig) (Engine, error) {
 	if runtimePath == "" {
 		runtimePath = ort.DefaultLibraryPath()
 	}
-	engine, err := ort.NewEngine(runtimePath)
-	if err != nil {
-		return nil, fmt.Errorf("initialize ONNX Runtime from %s: %w", runtimePath, err)
-	}
 	pipelineVersion := pipelineVersionForSpecs(cfg, []modelSpec{spec})
 	sessionConfig := detectorSessionConfig{
 		intraOpThreads:    cfg.IntraOpThreads,
 		executionProvider: cfg.ExecutionProvider,
 		deviceID:          cfg.DeviceID,
+		cpuMemArena:       cfg.CPUMemArena,
 	}
-	detector, err := newYOLODetector(engine, spec, path, sessionConfig)
+	mgr := &manager{
+		pipelineVersion: pipelineVersion,
+		runtimePath:     runtimePath,
+		modelPath:       path,
+		spec:            spec,
+		sessionConfig:   sessionConfig,
+		idleUnload:      time.Duration(cfg.IdleUnloadSeconds) * time.Second,
+	}
+	// If idle unloading is disabled, load the session eagerly as before.
+	if mgr.idleUnload == 0 {
+		if err := mgr.Warmup(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return mgr, nil
+}
+
+// Warmup eagerly loads the ONNX Runtime engine and model session.
+func (m *manager) Warmup(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrNotEnabled
+	}
+	if m.detector != nil {
+		return nil
+	}
+	return m.loadLocked()
+}
+
+func (m *manager) loadLocked() error {
+	engine, err := ort.NewEngine(m.runtimePath)
+	if err != nil {
+		return fmt.Errorf("initialize ONNX Runtime from %s: %w", m.runtimePath, err)
+	}
+	detector, err := newYOLODetector(engine, m.spec, m.modelPath, m.sessionConfig)
 	if err != nil {
 		engine.Close()
-		return nil, err
+		return err
 	}
-	return &manager{
-		pipelineVersion: pipelineVersion,
-		engine:          engine,
-		detector:        detector,
-	}, nil
+	m.engine = engine
+	m.detector = detector
+	return nil
+}
+
+func (m *manager) acquireDetector() (*yoloDetector, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, ErrNotEnabled
+	}
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	}
+	if m.detector == nil {
+		if err := m.loadLocked(); err != nil {
+			return nil, err
+		}
+	}
+	m.inFlight++
+	return m.detector, nil
+}
+
+func (m *manager) releaseDetector() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.inFlight > 0 {
+		m.inFlight--
+	}
+	if m.inFlight == 0 && !m.closed && m.idleUnload > 0 && m.detector != nil {
+		if m.idleTimer != nil {
+			m.idleTimer.Stop()
+		}
+		m.idleTimer = time.AfterFunc(m.idleUnload, m.unloadIfIdle)
+	}
+}
+
+func (m *manager) unloadIfIdle() {
+	m.mu.Lock()
+	if m.closed || m.inFlight > 0 || m.detector == nil {
+		m.mu.Unlock()
+		return
+	}
+	detector := m.detector
+	engine := m.engine
+	m.detector = nil
+	m.engine = nil
+	m.idleTimer = nil
+	m.mu.Unlock()
+
+	detector.Close()
+	if engine != nil {
+		engine.Close()
+	}
+	trimProcessMemory()
 }
 
 func (m *manager) Enabled() bool { return true }
@@ -119,6 +222,8 @@ func (m *manager) Enabled() bool { return true }
 func (m *manager) PipelineVersion() string { return m.pipelineVersion }
 
 func (m *manager) LoadedDetectors() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.detector == nil {
 		return nil
 	}
@@ -126,6 +231,8 @@ func (m *manager) LoadedDetectors() []string {
 }
 
 func (m *manager) AvailableProviders() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.engine == nil {
 		return nil
 	}
@@ -143,7 +250,13 @@ func (m *manager) Analyze(ctx context.Context, img image.Image) ([]Detection, er
 	if img == nil || img.Bounds().Dx() <= 0 || img.Bounds().Dy() <= 0 {
 		return nil, fmt.Errorf("invalid input image")
 	}
-	detections, err := m.detector.Detect(ctx, img)
+	detector, err := m.acquireDetector()
+	if err != nil {
+		return nil, err
+	}
+	defer m.releaseDetector()
+
+	detections, err := detector.Detect(ctx, img)
 	if err != nil {
 		return nil, err
 	}
@@ -152,21 +265,34 @@ func (m *manager) Analyze(ctx context.Context, img image.Image) ([]Detection, er
 }
 
 func (m *manager) Close() error {
-	if m.detector != nil {
-		m.detector.Close()
-		m.detector = nil
+	m.mu.Lock()
+	m.closed = true
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
 	}
-	if m.engine != nil {
-		m.engine.Close()
-		m.engine = nil
+	detector := m.detector
+	engine := m.engine
+	m.detector = nil
+	m.engine = nil
+	m.mu.Unlock()
+
+	if detector != nil {
+		detector.Close()
+	}
+	if engine != nil {
+		engine.Close()
+	}
+	if detector != nil || engine != nil {
+		trimProcessMemory()
 	}
 	return nil
 }
 
 func assignSubjectIndexes(detections []Detection) {
-	people := make([]int, 0)
+	people := make([]int, 0, 4)
 	for index, detection := range detections {
-		if detection.Kind == "person" {
+		if detection.ClassID == 0 { // person
 			people = append(people, index)
 		}
 	}
@@ -181,7 +307,7 @@ func assignSubjectIndexes(detections []Detection) {
 		detections[detectionIndex].SubjectIndex = subjectIndex
 	}
 	for i := range detections {
-		if detections[i].Kind == "person" {
+		if detections[i].ClassID == 0 {
 			continue
 		}
 		if detections[i].SubjectIndex >= 0 {
@@ -210,7 +336,7 @@ func assignSubjectIndexes(detections []Detection) {
 func filterAndSortDetections(detections []Detection) []Detection {
 	filtered := detections[:0]
 	for _, detection := range detections {
-		if detection.Kind == "" || detection.Detector == "" || detection.Confidence <= 0 {
+		if detection.Label == "" || detection.Confidence <= 0 {
 			continue
 		}
 		detection.BBox = clipRect(detection.BBox, 1, 1)
@@ -227,11 +353,8 @@ func filterAndSortDetections(detections []Detection) []Detection {
 		if a.SubjectIndex != b.SubjectIndex {
 			return a.SubjectIndex < b.SubjectIndex
 		}
-		if a.Kind != b.Kind {
-			return a.Kind < b.Kind
-		}
-		if a.Detector != b.Detector {
-			return a.Detector < b.Detector
+		if a.ClassID != b.ClassID {
+			return a.ClassID < b.ClassID
 		}
 		if a.Confidence != b.Confidence {
 			return a.Confidence > b.Confidence
@@ -241,6 +364,5 @@ func filterAndSortDetections(detections []Detection) []Detection {
 		}
 		return a.BBox.Y1 < b.BBox.Y1
 	})
-	copy(detections, filtered)
-	return detections[:len(filtered)]
+	return filtered
 }

@@ -294,8 +294,10 @@ func loadConfig() Config {
 		"vision.rescan_interval":       600,
 		"vision.max_attempts":          5,
 		"vision.timeout_seconds":       120,
+		"vision.idle_unload_seconds":   600,
 		"vision.max_source_pixels":     uint64(50_000_000),
-		"vision.intra_op_threads":      1,
+		"vision.intra_op_threads":      2,
+		"vision.cpu_mem_arena":         false,
 		"vision.enqueue_batch_size":    200,
 	}
 
