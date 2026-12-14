@@ -70,7 +70,7 @@ func settingsEqual(a, b *meilisearch.Settings) bool {
 
 func (m *SearcherMeilisearch) AddDocuments(ctx context.Context, docs []*dto.ArtworkSearchDocument) error {
 	primaryKey := "id"
-	_, err := m.client.AddDocumentsWithContext(ctx, docs, &meilisearch.DocumentOptions{
+	_, err := m.client.AddDocuments(ctx, docs, &meilisearch.DocumentOptions{
 		PrimaryKey: &primaryKey,
 	})
 	return err
@@ -81,7 +81,7 @@ func (m *SearcherMeilisearch) AddDocumentsAndWait(ctx context.Context, docs []*d
 		return nil
 	}
 	primaryKey := "id"
-	info, err := m.client.AddDocumentsWithContext(ctx, docs, &meilisearch.DocumentOptions{
+	info, err := m.client.AddDocuments(ctx, docs, &meilisearch.DocumentOptions{
 		PrimaryKey: &primaryKey,
 	})
 	if err != nil {
@@ -90,7 +90,7 @@ func (m *SearcherMeilisearch) AddDocumentsAndWait(ctx context.Context, docs []*d
 		}
 		return err
 	}
-	task, err := m.client.WaitForTaskWithContext(ctx, info.TaskUID, time.Second)
+	task, err := m.client.WaitForTask(ctx, info.TaskUID, time.Second)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -104,12 +104,12 @@ func (m *SearcherMeilisearch) AddDocumentsAndWait(ctx context.Context, docs []*d
 }
 
 func (m *SearcherMeilisearch) DeleteDocuments(ctx context.Context, ids []string) error {
-	_, err := m.client.DeleteDocumentsWithContext(ctx, ids, nil)
+	_, err := m.client.DeleteDocuments(ctx, ids, nil)
 	return err
 }
 
 func (m *SearcherMeilisearch) DeleteAllDocuments(ctx context.Context) error {
-	_, err := m.client.DeleteAllDocumentsWithContext(ctx, nil)
+	_, err := m.client.DeleteAllDocuments(ctx, nil)
 	return err
 }
 
@@ -129,7 +129,7 @@ func (m *SearcherMeilisearch) GetMissingArtworkIDs(ctx context.Context, ids []ou
 	existing := make(map[string]struct{}, len(ids))
 	for {
 		var resp meilisearch.DocumentsResult
-		if err := m.client.GetDocumentsWithContext(ctx, req, &resp); err != nil {
+		if err := m.client.GetDocuments(ctx, req, &resp); err != nil {
 			return nil, fmt.Errorf("meilisearch get documents failed: %w", err)
 		}
 		for _, hit := range resp.Results {
@@ -177,7 +177,7 @@ func Open(ctx context.Context, cfg runtimecfg.MeiliSearchConfig) (*SearcherMeili
 		}),
 	)
 	defer probe.Close()
-	if _, err := probe.Index(cfg.Index).SearchWithContext(probeCtx, "", &meilisearch.SearchRequest{Limit: 0}); err != nil {
+	if _, err := probe.Index(cfg.Index).Search(probeCtx, "", &meilisearch.SearchRequest{Limit: 0}); err != nil {
 		return nil, fmt.Errorf("meilisearch startup search failed: %w", err)
 	}
 	manager := meilisearch.New(cfg.Host, meilisearch.WithAPIKey(cfg.Key))
@@ -189,22 +189,22 @@ func NewSearcher(ctx context.Context, cfg runtimecfg.MeiliSearchConfig) (*Search
 		return nil, err
 	}
 	manager := meilisearch.New(cfg.Host, meilisearch.WithAPIKey(cfg.Key))
-	_, err := manager.HealthWithContext(ctx)
+	_, err := manager.Health(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("meilisearch health check failed: %w", err)
 	}
 	// create index if not exists
 	index := manager.Index(cfg.Index)
-	_, err = index.FetchInfoWithContext(ctx)
+	_, err = index.FetchInfo(ctx)
 	if err == nil {
-		currentSettings, err := index.GetSettingsWithContext(ctx)
+		currentSettings, err := index.GetSettings(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("meilisearch get settings failed: %w", err)
 		}
 		desiredSettings := meilisearchIndexSettings()
 		if !settingsEqual(currentSettings, desiredSettings) {
 			log.Info("meilisearch index settings are different from desired settings, updating settings")
-			_, err = index.UpdateSettingsWithContext(ctx, desiredSettings)
+			_, err = index.UpdateSettings(ctx, desiredSettings)
 			if err != nil {
 				return nil, fmt.Errorf("meilisearch update settings failed: %w", err)
 			}
@@ -213,7 +213,7 @@ func NewSearcher(ctx context.Context, cfg runtimecfg.MeiliSearchConfig) (*Search
 	// 如果索引不存在，则创建索引并设置 settings
 	if err != nil && strings.Contains(err.Error(), "index_not_found") {
 		log.Info("meilisearch index not found, creating index", "index", cfg.Index)
-		_, err = manager.CreateIndexWithContext(ctx, &meilisearch.IndexConfig{
+		_, err = manager.CreateIndex(ctx, &meilisearch.IndexConfig{
 			Uid:        cfg.Index,
 			PrimaryKey: "id",
 		})
@@ -221,7 +221,7 @@ func NewSearcher(ctx context.Context, cfg runtimecfg.MeiliSearchConfig) (*Search
 			return nil, fmt.Errorf("meilisearch create index failed: %w", err)
 		}
 		index = manager.Index(cfg.Index)
-		_, err = index.UpdateSettingsWithContext(ctx, meilisearchIndexSettings())
+		_, err = index.UpdateSettings(ctx, meilisearchIndexSettings())
 		if err != nil {
 			return nil, fmt.Errorf("meilisearch update settings failed: %w", err)
 		}
@@ -251,7 +251,7 @@ func (m *SearcherMeilisearch) SearchArtworks(ctx context.Context, que *query.Art
 			SemanticRatio: que.HybridSemanticRatio,
 		}
 	}
-	resp, err := m.client.SearchWithContext(ctx, que.Query, req)
+	resp, err := m.client.Search(ctx, que.Query, req)
 	if err != nil {
 		return nil, fmt.Errorf("meilisearch search failed: %w", err)
 	}
@@ -293,7 +293,7 @@ func (m *SearcherMeilisearch) FindSimilarArtworks(ctx context.Context, que *quer
 		Embedder:             m.cfg.Embedder,
 	}
 	var resp meilisearch.SimilarDocumentResult
-	err := m.client.SearchSimilarDocumentsWithContext(ctx, req, &resp)
+	err := m.client.SearchSimilarDocuments(ctx, req, &resp)
 	if err != nil {
 		return nil, fmt.Errorf("meilisearch similar search failed: %w", err)
 	}

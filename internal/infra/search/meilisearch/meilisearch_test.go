@@ -270,7 +270,7 @@ func TestAddDocumentsAndWaitPropagatesPollingError(t *testing.T) {
 	searcher := &SearcherMeilisearch{client: meilisearch.New(server.URL).Index("artworks")}
 	err := searcher.AddDocumentsAndWait(ctx, []*dto.ArtworkSearchDocument{{ID: "artwork"}})
 	var sdkErr *meilisearch.Error
-	if !errors.As(err, &sdkErr) || sdkErr.MeilisearchApiError.Code != "task_not_found" {
+	if !errors.As(err, &sdkErr) || sdkErr.APIError.Code != "task_not_found" {
 		t.Fatalf("error = %v, want task_not_found polling error", err)
 	}
 	if !strings.Contains(err.Error(), "42") {
