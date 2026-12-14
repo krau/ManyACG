@@ -38,10 +38,34 @@ type PictureVisionResult struct {
 	ObjectCount       uint16    `gorm:"not null;default:0" json:"object_count"`
 	SubjectCount      uint16    `gorm:"not null;default:0" json:"subject_count"`
 	UnassignedCount   uint16    `gorm:"not null;default:0" json:"unassigned_count"`
+	ClassMask         uint32    `gorm:"not null;default:0;index:idx_picture_vision_class_mask" json:"class_mask"`
 	AnalyzedAt        time.Time `gorm:"not null" json:"analyzed_at"`
 	Objects           []byte    `gorm:"type:bytea" json:"-"`
 
 	Picture *Picture `gorm:"foreignKey:PictureID;references:ID;constraint:OnDelete:CASCADE" json:"-"`
+}
+
+// ComputeClassMask returns a 32-bit bitmask with bit ClassID set for each
+// detected object present in objects.
+func ComputeClassMask(objects []CompactVisionObject) uint32 {
+	var mask uint32
+	for _, obj := range objects {
+		if obj.ClassID < 32 {
+			mask |= 1 << obj.ClassID
+		}
+	}
+	return mask
+}
+
+// ClassMaskForIDs builds a 32-bit bitmask from one or more class IDs.
+func ClassMaskForIDs(classIDs ...uint8) uint32 {
+	var mask uint32
+	for _, id := range classIDs {
+		if id < 32 {
+			mask |= 1 << id
+		}
+	}
+	return mask
 }
 
 func quantizeUnit(v float32) uint16 {

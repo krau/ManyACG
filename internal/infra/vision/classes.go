@@ -1,5 +1,7 @@
 package vision
 
+import "fmt"
+
 type UnifiedClass struct {
 	ID          uint8
 	Label       string
@@ -48,4 +50,25 @@ func ClassMeta(id uint8) (label, displayName string) {
 		return c.Label, c.DisplayName
 	}
 	return "unknown", "Unknown"
+}
+
+// ClassIDByLabel resolves a unified class label to its numeric ID.
+func ClassIDByLabel(label string) (uint8, bool) {
+	c, ok := unifiedClassIndex[label]
+	return c.ID, ok
+}
+
+// ClassMaskByLabels builds a 32-bit bitmask for the given class labels.
+func ClassMaskByLabels(labels []string) (uint32, error) {
+	var mask uint32
+	for _, label := range labels {
+		id, ok := ClassIDByLabel(label)
+		if !ok {
+			return 0, fmt.Errorf("unknown vision class %q", label)
+		}
+		if id < 32 {
+			mask |= 1 << id
+		}
+	}
+	return mask, nil
 }

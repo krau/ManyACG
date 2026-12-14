@@ -93,6 +93,7 @@ func (d *DB) CompletePictureAnalysis(ctx context.Context, pictureID ouid.OUID,
 		result.ObjectCount = uint16(len(objects))
 		result.SubjectCount = uint16(len(subjects))
 		result.UnassignedCount = unassigned
+		result.ClassMask = entity.ComputeClassMask(objects)
 		result.AnalyzedAt = now
 		result.Objects = packed
 
@@ -107,6 +108,7 @@ func (d *DB) CompletePictureAnalysis(ctx context.Context, pictureID ouid.OUID,
 				"object_count",
 				"subject_count",
 				"unassigned_count",
+				"class_mask",
 				"analyzed_at",
 				"objects",
 			}),
@@ -129,6 +131,7 @@ func (d *DB) GetPictureVisionResultsByPictureIDs(ctx context.Context, pictureIDs
 			"object_count",
 			"subject_count",
 			"unassigned_count",
+			"class_mask",
 			"analyzed_at",
 		)
 	}

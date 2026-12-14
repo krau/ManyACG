@@ -346,3 +346,56 @@ func TestUpdateArtworkPicturesPreservesDroppedPictureData(t *testing.T) {
 		t.Fatalf("dropped picture vision result was deleted: %d", resultCount)
 	}
 }
+
+func TestVisionClassMaskBitwiseFiltering(t *testing.T) {
+	ctx := context.Background()
+	repository := newVisionTestDB(t)
+	pic1 := seedVisionPicture(t, repository)
+	pic2 := seedVisionPicture(t, repository)
+	pic3 := seedVisionPicture(t, repository)
+
+	// pic1: person(0) + face(3) + foot(15)
+	completeVisionResult(t, repository, pic1, "v1", "phash-vision", []entity.CompactVisionObject{
+		{ClassID: 0, SubjectIndex: 0, Confidence: 0.9, X1: 0.1, Y1: 0.1, X2: 0.9, Y2: 0.9},
+		{ClassID: 3, SubjectIndex: 0, Confidence: 0.8, X1: 0.3, Y1: 0.2, X2: 0.5, Y2: 0.4},
+		{ClassID: 15, SubjectIndex: 0, Confidence: 0.7, X1: 0.4, Y1: 0.8, X2: 0.6, Y2: 0.95},
+	})
+	// pic2: person(0) + armpit(6) + genitalia(13)
+	completeVisionResult(t, repository, pic2, "v1", "phash-vision", []entity.CompactVisionObject{
+		{ClassID: 0, SubjectIndex: 0, Confidence: 0.9, X1: 0.1, Y1: 0.1, X2: 0.9, Y2: 0.9},
+		{ClassID: 6, SubjectIndex: 0, Confidence: 0.8, X1: 0.3, Y1: 0.3, X2: 0.4, Y2: 0.4},
+		{ClassID: 13, SubjectIndex: 0, Confidence: 0.85, X1: 0.4, Y1: 0.6, X2: 0.5, Y2: 0.7},
+	})
+	// pic3: empty
+	completeVisionResult(t, repository, pic3, "v1", "phash-vision", nil)
+
+	// Verify stored ClassMask in summary read.
+	summaries, err := repository.GetPictureVisionResultsByPictureIDs(ctx, []ouid.OUID{pic1, pic2, pic3}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	masks := map[ouid.OUID]uint32{}
+	for _, s := range summaries {
+		masks[s.PictureID] = s.ClassMask
+	}
+	if masks[pic1] != entity.ClassMaskForIDs(0, 3, 15) {
+		t.Fatalf("pic1 class_mask = %b, want %b", masks[pic1], entity.ClassMaskForIDs(0, 3, 15))
+	}
+	if masks[pic3] != 0 {
+		t.Fatalf("pic3 class_mask = %b, want 0", masks[pic3])
+	}
+
+	// Reverse-lookup artworks having person(0) AND foot(15), excluding genitalia(13).
+	requireMask := entity.ClassMaskForIDs(0, 15)
+	excludeMask := entity.ClassMaskForIDs(13)
+	var matchedPicIDs []ouid.OUID
+	if err := repository.db.WithContext(ctx).
+		Table("picture_vision_results").
+		Where("(class_mask & ?) = ? AND (class_mask & ?) = 0", requireMask, requireMask, excludeMask).
+		Pluck("picture_id", &matchedPicIDs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(matchedPicIDs) != 1 || matchedPicIDs[0] != pic1 {
+		t.Fatalf("bitwise filter matched %v, want [%s]", matchedPicIDs, pic1.Hex())
+	}
+}
