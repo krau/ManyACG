@@ -1,6 +1,11 @@
 package runtimecfg
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/spf13/viper"
+)
 
 func validVisionConfig() VisionConfig {
 	return VisionConfig{
@@ -82,5 +87,35 @@ func TestVisionClassThresholdValidation(t *testing.T) {
 	cfg.ClassThresholds = map[string]float64{"foot": 0.3}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid class threshold rejected: %v", err)
+	}
+}
+
+func TestVisionManyACGEnvOverridesUnmarshal(t *testing.T) {
+	t.Setenv("MANYACG_VISION_MANYACG_MODEL_PATH", "/custom/model.onnx")
+	t.Setenv("MANYACG_VISION_MANYACG_SHA256", "deadbeef")
+	t.Setenv("MANYACG_VISION_MANYACG_THRESHOLD", "0.42")
+	t.Setenv("MANYACG_VISION_MANYACG_IOU_THRESHOLD", "0.55")
+	t.Setenv("MANYACG_VISION_MANYACG_MAX_DET", "123")
+
+	v := viper.New()
+	v.SetEnvPrefix("manyacg")
+	v.AutomaticEnv()
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.SetDefault("vision.manyacg.model_path", DefaultVisionModelPath)
+	v.SetDefault("vision.manyacg.sha256", "")
+	v.SetDefault("vision.manyacg.threshold", 0.25)
+	v.SetDefault("vision.manyacg.iou_threshold", 0.7)
+	v.SetDefault("vision.manyacg.max_det", 300)
+
+	var cfg Config
+	if err := v.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if cfg.Vision.ManyACG.ModelPath != "/custom/model.onnx" ||
+		cfg.Vision.ManyACG.SHA256 != "deadbeef" ||
+		cfg.Vision.ManyACG.Threshold != 0.42 ||
+		cfg.Vision.ManyACG.IoUThreshold != 0.55 ||
+		cfg.Vision.ManyACG.MaxDet != 123 {
+		t.Fatalf("env overrides were not applied: %+v", cfg.Vision.ManyACG)
 	}
 }
