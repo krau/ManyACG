@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -115,6 +116,18 @@ func (s *Service) AnalyzePicture(ctx context.Context, attempt visionqueue.Attemp
 	if err := s.repos.Vision().CompletePictureAnalysis(
 		ctx, attempt.PictureID, attempt.PipelineVersion, attempt.SourceFingerprint, result, objects,
 	); err != nil {
+		if errors.Is(err, repo.ErrVisionResultStale) && s.visionQueue != nil {
+			if latest, getErr := s.repos.Picture().GetPictureByID(ctx, attempt.PictureID); getErr == nil {
+				latestFingerprint := repo.VisionSourceFingerprint(latest.Phash, latest.Original)
+				if latestFingerprint != attempt.SourceFingerprint {
+					s.visionQueue.Enqueue(visionqueue.Source{
+						PictureID:         attempt.PictureID,
+						PipelineVersion:   attempt.PipelineVersion,
+						SourceFingerprint: latestFingerprint,
+					})
+				}
+			}
+		}
 		return 0, err
 	}
 	return len(objects), nil
