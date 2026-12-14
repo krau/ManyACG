@@ -161,7 +161,6 @@ var schemaModels = []any{
 	&entity.Artwork{},
 	&entity.Picture{},
 	&entity.PictureVisionResult{},
-	&entity.PictureObject{},
 	&entity.UgoiraMeta{},
 	&entity.Video{},
 	&entity.CachedArtwork{},

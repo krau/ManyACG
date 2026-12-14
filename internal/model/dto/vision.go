@@ -7,7 +7,7 @@ import (
 type PictureObjectSet struct {
 	Task    *VisionTaskStatus
 	Result  *entity.PictureVisionResult
-	Objects []*entity.PictureObject
+	Objects []entity.CompactVisionObject
 }
 
 type VisionTaskStatus struct {

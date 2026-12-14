@@ -3,13 +3,13 @@ package database
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/krau/ManyACG/internal/model/entity"
 	"github.com/krau/ManyACG/internal/repo"
 	"github.com/ncruces/go-sqlite3/gormlite"
 	"github.com/unvgo/ouid"
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -33,7 +33,6 @@ func newVisionTestDB(t *testing.T) *DB {
 		&entity.Artwork{},
 		&entity.Picture{},
 		&entity.PictureVisionResult{},
-		&entity.PictureObject{},
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -56,13 +55,8 @@ func TestVisionSchemaMigratesWithApplicationModels(t *testing.T) {
 	if err := gdb.AutoMigrate(schemaModels...); err != nil {
 		t.Fatal(err)
 	}
-	for _, model := range []any{
-		&entity.PictureVisionResult{},
-		&entity.PictureObject{},
-	} {
-		if !gdb.Migrator().HasTable(model) {
-			t.Fatalf("missing table for %T", model)
-		}
+	if !gdb.Migrator().HasTable(&entity.PictureVisionResult{}) {
+		t.Fatalf("missing table for PictureVisionResult")
 	}
 }
 
@@ -100,10 +94,11 @@ func seedVisionPicture(t *testing.T, repository *DB) ouid.OUID {
 }
 
 func completeVisionResult(t *testing.T, repository *DB, pictureID ouid.OUID,
-	pipelineVersion, sourceFingerprint string, objects []*entity.PictureObject,
+	pipelineVersion, sourceFingerprint string, objects []entity.CompactVisionObject,
 ) {
 	t.Helper()
 	result := &entity.PictureVisionResult{
+		Model:       "yolo26m-class16@test",
 		ImageWidth:  1000,
 		ImageHeight: 1500,
 	}
@@ -119,56 +114,54 @@ func TestVisionResultLifecycle(t *testing.T) {
 	repository := newVisionTestDB(t)
 	pictureID := seedVisionPicture(t, repository)
 	version := "objects-test-v1"
-	object := &entity.PictureObject{
-		Detector:     "head",
-		Model:        "head_detect_v2.0_n@test",
-		Label:        "head",
-		Kind:         "head",
-		DisplayName:  "Head",
+	object := entity.CompactVisionObject{
+		ClassID:      2, // head
 		SubjectIndex: 0,
 		Confidence:   0.9,
 		X1:           0.1,
 		Y1:           0.2,
 		X2:           0.3,
 		Y2:           0.4,
-		Attributes:   datatypes.NewJSONType(map[string]any{"source": "test"}),
 	}
 	completeVisionResult(t, repository, pictureID, version, "phash-vision",
-		[]*entity.PictureObject{object})
+		[]entity.CompactVisionObject{object})
 
-	results, err := repository.GetPictureVisionResultsByPictureIDs(ctx, []ouid.OUID{pictureID})
+	// Summary-only read omits binary objects blob.
+	summaries, err := repository.GetPictureVisionResultsByPictureIDs(ctx, []ouid.OUID{pictureID}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(results) != 1 || results[0].PipelineVersion != version ||
-		results[0].ObjectCount != 1 || results[0].SubjectCount != 1 ||
-		results[0].UnassignedCount != 0 || results[0].ImageWidth != 1000 {
-		t.Fatalf("unexpected result: %+v", results)
+	if len(summaries) != 1 || summaries[0].PipelineVersion != version ||
+		summaries[0].ObjectCount != 1 || summaries[0].SubjectCount != 1 ||
+		summaries[0].UnassignedCount != 0 || summaries[0].ImageWidth != 1000 ||
+		len(summaries[0].Objects) != 0 {
+		t.Fatalf("unexpected summary result: %+v", summaries)
 	}
-	objects, err := repository.GetPictureObjectsByPictureIDs(ctx, []ouid.OUID{pictureID})
+
+	// Full read decodes packed objects accurately.
+	results, err := repository.GetPictureVisionResultsByPictureIDs(ctx, []ouid.OUID{pictureID}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(objects) != 1 || objects[0].Kind != "head" ||
-		objects[0].Attributes.Data()["source"] != "test" {
-		t.Fatalf("unexpected objects: %+v", objects)
+	objects, err := entity.DecodeCompactObjects(results[0].Objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objects) != 1 || objects[0].ClassID != 2 || objects[0].SubjectIndex != 0 ||
+		math.Abs(float64(objects[0].Confidence-0.9)) > 1e-4 ||
+		math.Abs(float64(objects[0].X1-0.1)) > 1e-4 ||
+		math.Abs(float64(objects[0].Y2-0.4)) > 1e-4 {
+		t.Fatalf("unexpected decoded objects: %+v", objects)
 	}
 
 	completeVisionResult(t, repository, pictureID, "objects-test-v2", "phash-vision", nil)
-	results, err = repository.GetPictureVisionResultsByPictureIDs(ctx, []ouid.OUID{pictureID})
+	results, err = repository.GetPictureVisionResultsByPictureIDs(ctx, []ouid.OUID{pictureID}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(results) != 1 || results[0].PipelineVersion != "objects-test-v2" ||
-		results[0].ObjectCount != 0 {
+		results[0].ObjectCount != 0 || len(results[0].Objects) != 0 {
 		t.Fatalf("result was not replaced: %+v", results)
-	}
-	objects, err = repository.GetPictureObjectsByPictureIDs(ctx, []ouid.OUID{pictureID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(objects) != 0 {
-		t.Fatalf("objects were not replaced: %+v", objects)
 	}
 }
 
@@ -188,7 +181,7 @@ func TestVisionCompleteRejectsStaleSource(t *testing.T) {
 	if !errors.Is(err, repo.ErrVisionResultStale) {
 		t.Fatalf("Complete error = %v, want stale", err)
 	}
-	results, err := repository.GetPictureVisionResultsByPictureIDs(ctx, []ouid.OUID{pictureID})
+	results, err := repository.GetPictureVisionResultsByPictureIDs(ctx, []ouid.OUID{pictureID}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,11 +223,12 @@ func TestVisionBackfillSourcesUseCursorAndFingerprint(t *testing.T) {
 	completeVisionResult(t, repository, expected[1], version, "phash-vision", nil)
 	completeVisionResult(t, repository, expected[2], version, "phash-vision", nil)
 
+	// When all pictures are up-to-date, SQL LEFT JOIN returns 0 rows immediately.
 	sources, next, err = repository.GetVisionPictureSources(ctx, version, ouid.OUID{}, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sources) != 0 || next != expected[2] {
+	if len(sources) != 0 || !next.IsZero() {
 		t.Fatalf("up-to-date scan: sources=%d next=%s", len(sources), next.Hex())
 	}
 	if err := repository.db.Model(&entity.Picture{}).
@@ -257,33 +251,18 @@ func TestDeletePictureRemovesVisionRows(t *testing.T) {
 	repository := newVisionTestDB(t)
 	pictureID := seedVisionPicture(t, repository)
 	completeVisionResult(t, repository, pictureID, "objects-delete", "phash-vision",
-		[]*entity.PictureObject{{
-			Detector: "person", Model: "person@test", Label: "person", Kind: "person",
-			SubjectIndex: 0, Confidence: 0.9, X1: 0.1, Y1: 0.1, X2: 0.9, Y2: 0.9,
-			Attributes: datatypes.NewJSONType(map[string]any{}),
+		[]entity.CompactVisionObject{{
+			ClassID: 0, SubjectIndex: 0, Confidence: 0.9, X1: 0.1, Y1: 0.1, X2: 0.9, Y2: 0.9,
 		}})
 	if err := repository.DeletePictureByID(ctx, pictureID); err != nil {
 		t.Fatal(err)
 	}
-	for _, countRow := range []func() (int64, error){
-		func() (int64, error) {
-			var n int64
-			err := repository.db.Model(&entity.PictureVisionResult{}).Where("picture_id = ?", pictureID).Count(&n).Error
-			return n, err
-		},
-		func() (int64, error) {
-			var n int64
-			err := repository.db.Model(&entity.PictureObject{}).Where("picture_id = ?", pictureID).Count(&n).Error
-			return n, err
-		},
-	} {
-		n, err := countRow()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n != 0 {
-			t.Fatalf("vision rows remained after picture deletion: %d", n)
-		}
+	var n int64
+	if err := repository.db.Model(&entity.PictureVisionResult{}).Where("picture_id = ?", pictureID).Count(&n).Error; err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("vision rows remained after picture deletion: %d", n)
 	}
 }
 
@@ -296,10 +275,8 @@ func TestDeleteArtworkRemovesVisionRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	completeVisionResult(t, repository, pictureID, "objects-delete-artwork", "phash-vision",
-		[]*entity.PictureObject{{
-			Detector: "person", Model: "person@test", Label: "person", Kind: "person",
-			SubjectIndex: 0, Confidence: 0.9, X1: 0.1, Y1: 0.1, X2: 0.9, Y2: 0.9,
-			Attributes: datatypes.NewJSONType(map[string]any{}),
+		[]entity.CompactVisionObject{{
+			ClassID: 0, SubjectIndex: 0, Confidence: 0.9, X1: 0.1, Y1: 0.1, X2: 0.9, Y2: 0.9,
 		}})
 	if err := repository.DeleteArtworkByID(ctx, picture.ArtworkID); err != nil {
 		t.Fatal(err)
@@ -313,11 +290,6 @@ func TestDeleteArtworkRemovesVisionRows(t *testing.T) {
 		func() (int64, error) {
 			var count int64
 			err := repository.db.Model(&entity.PictureVisionResult{}).Where("picture_id = ?", pictureID).Count(&count).Error
-			return count, err
-		},
-		func() (int64, error) {
-			var count int64
-			err := repository.db.Model(&entity.PictureObject{}).Where("picture_id = ?", pictureID).Count(&count).Error
 			return count, err
 		},
 	} {
@@ -340,10 +312,8 @@ func TestUpdateArtworkPicturesPreservesDroppedPictureData(t *testing.T) {
 		t.Fatal(err)
 	}
 	completeVisionResult(t, repository, oldPictureID, "objects-replace-pictures", "phash-vision",
-		[]*entity.PictureObject{{
-			Detector: "person", Model: "person@test", Label: "person", Kind: "person",
-			SubjectIndex: 0, Confidence: 0.9, X1: 0.1, Y1: 0.1, X2: 0.9, Y2: 0.9,
-			Attributes: datatypes.NewJSONType(map[string]any{}),
+		[]entity.CompactVisionObject{{
+			ClassID: 0, SubjectIndex: 0, Confidence: 0.9, X1: 0.1, Y1: 0.1, X2: 0.9, Y2: 0.9,
 		}})
 
 	newPicture := &entity.Picture{
@@ -374,14 +344,5 @@ func TestUpdateArtworkPicturesPreservesDroppedPictureData(t *testing.T) {
 	}
 	if resultCount != 1 {
 		t.Fatalf("dropped picture vision result was deleted: %d", resultCount)
-	}
-	var objectCount int64
-	if err := repository.db.Model(&entity.PictureObject{}).
-		Where("picture_id = ?", oldPictureID).
-		Count(&objectCount).Error; err != nil {
-		t.Fatal(err)
-	}
-	if objectCount != 1 {
-		t.Fatalf("dropped picture objects were deleted: %d", objectCount)
 	}
 }

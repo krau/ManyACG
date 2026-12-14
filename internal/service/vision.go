@@ -18,7 +18,6 @@ import (
 	"github.com/krau/ManyACG/pkg/osutil"
 	"github.com/unvgo/ouid"
 	_ "golang.org/x/image/webp"
-	"gorm.io/datatypes"
 )
 
 func (s *Service) VisionPipelineVersion() string {
@@ -56,7 +55,7 @@ func (s *Service) AnalyzePicture(ctx context.Context, attempt visionqueue.Attemp
 		return 0, repo.ErrVisionResultStale
 	}
 
-	file, err := s.openPictureOriginal(ctx, picture)
+	file, err := s.openPictureForVision(ctx, picture)
 	if err != nil {
 		return 0, err
 	}
@@ -85,33 +84,31 @@ func (s *Service) AnalyzePicture(ctx context.Context, attempt visionqueue.Attemp
 		return 0, err
 	}
 
-	objects := make([]*entity.PictureObject, 0, len(detections))
+	objects := make([]entity.CompactVisionObject, 0, len(detections))
+	model := ""
 	for _, detection := range detections {
-		attributes := detection.Attributes
-		if attributes == nil {
-			attributes = map[string]any{}
+		if model == "" {
+			model = detection.Model
 		}
-		objects = append(objects, &entity.PictureObject{
-			PictureID:    attempt.PictureID,
-			Detector:     detection.Detector,
-			Model:        detection.Model,
-			Label:        detection.Label,
-			Kind:         detection.Kind,
-			DisplayName:  detection.DisplayName,
-			Side:         detection.Side,
-			Exposure:     detection.Exposure,
-			SubjectIndex: detection.SubjectIndex,
+		objects = append(objects, entity.CompactVisionObject{
+			ClassID:      detection.ClassID,
+			SubjectIndex: int16(detection.SubjectIndex),
 			Confidence:   float32(detection.Confidence),
 			X1:           float32(detection.BBox.X1),
 			Y1:           float32(detection.BBox.Y1),
 			X2:           float32(detection.BBox.X2),
 			Y2:           float32(detection.BBox.Y2),
-			Attributes:   datatypes.NewJSONType(attributes),
 		})
 	}
+	imgW, imgH := picture.Width, picture.Height
+	if imgW == 0 || imgH == 0 {
+		imgW = uint(img.Bounds().Dx())
+		imgH = uint(img.Bounds().Dy())
+	}
 	result := &entity.PictureVisionResult{
-		ImageWidth:  uint(img.Bounds().Dx()),
-		ImageHeight: uint(img.Bounds().Dy()),
+		Model:       model,
+		ImageWidth:  imgW,
+		ImageHeight: imgH,
 	}
 	if err := s.repos.Vision().CompletePictureAnalysis(
 		ctx, attempt.PictureID, attempt.PipelineVersion, attempt.SourceFingerprint, result, objects,
@@ -133,8 +130,18 @@ func (s *Service) AnalyzePicture(ctx context.Context, attempt visionqueue.Attemp
 	return len(objects), nil
 }
 
-func (s *Service) openPictureOriginal(ctx context.Context, picture *entity.Picture) (*osutil.File, error) {
-	if detail := picture.StorageInfo.Data().Original; detail != nil {
+// openPictureForVision prefers the locally stored Regular rendition (typically
+// ~1200-2500px WebP, well above the 640px model input) to avoid downloading
+// multi-megabyte originals from Telegram/remote storage, falling back to
+// Original only when Regular is unavailable.
+func (s *Service) openPictureForVision(ctx context.Context, picture *entity.Picture) (*osutil.File, error) {
+	storageInfo := picture.StorageInfo.Data()
+	if detail := storageInfo.Regular; detail != nil {
+		if f, err := s.StorageGetFile(ctx, *detail); err == nil {
+			return f, nil
+		}
+	}
+	if detail := storageInfo.Original; detail != nil {
 		return s.StorageGetFile(ctx, *detail)
 	}
 	return s.DownloadOriginFile(ctx, picture.Original)
@@ -145,16 +152,9 @@ func (s *Service) GetPictureObjectSets(ctx context.Context, pictureIDs []ouid.OU
 	if len(pictureIDs) == 0 {
 		return result, nil
 	}
-	results, err := s.repos.Vision().GetPictureVisionResultsByPictureIDs(ctx, pictureIDs)
+	results, err := s.repos.Vision().GetPictureVisionResultsByPictureIDs(ctx, pictureIDs, includeObjects)
 	if err != nil {
 		return nil, err
-	}
-	var objects []*entity.PictureObject
-	if includeObjects {
-		objects, err = s.repos.Vision().GetPictureObjectsByPictureIDs(ctx, pictureIDs)
-		if err != nil {
-			return nil, err
-		}
 	}
 	var tasks map[ouid.OUID]visionqueue.Snapshot
 	if s.visionQueue != nil {
@@ -176,14 +176,13 @@ func (s *Service) GetPictureObjectSets(ctx context.Context, pictureIDs []ouid.OU
 			result[visionResult.PictureID] = set
 		}
 		set.Result = visionResult
-	}
-	for _, object := range objects {
-		set := result[object.PictureID]
-		if set == nil {
-			set = &dto.PictureObjectSet{}
-			result[object.PictureID] = set
+		if includeObjects && len(visionResult.Objects) > 0 {
+			decoded, err := entity.DecodeCompactObjects(visionResult.Objects)
+			if err != nil {
+				return nil, err
+			}
+			set.Objects = decoded
 		}
-		set.Objects = append(set.Objects, object)
 	}
 	return result, nil
 }
