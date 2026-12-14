@@ -96,6 +96,13 @@ func PipelineVersion(cfg runtimecfg.VisionConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return pipelineVersionForSpecs(cfg, specs), nil
+}
+
+func pipelineVersionForSpecs(cfg runtimecfg.VisionConfig, specs []modelSpec) string {
+	if cfg.PipelineVersion != "" {
+		return cfg.PipelineVersion
+	}
 	hash := sha256.New()
 	for _, spec := range specs {
 		_, _ = fmt.Fprintf(hash, "%s|%s|%s|%.8f|%.8f|%d|%t|%d;",
@@ -110,20 +117,27 @@ func PipelineVersion(cfg runtimecfg.VisionConfig) (string, error) {
 	for _, label := range labels {
 		_, _ = fmt.Fprintf(hash, "class:%s=%.8f;", label, cfg.ClassThresholds[label])
 	}
-	return "objects-" + hex.EncodeToString(hash.Sum(nil))[:12], nil
+	return "objects-" + hex.EncodeToString(hash.Sum(nil))[:12]
 }
 
-func verifySHA256(path, expected string) error {
+func fileSHA256(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer file.Close()
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func verifySHA256(path, expected string) error {
+	actual, err := fileSHA256(path)
+	if err != nil {
 		return err
 	}
-	actual := hex.EncodeToString(hash.Sum(nil))
 	if actual != expected {
 		return fmt.Errorf("sha256 mismatch: got %s, expected %s", actual, expected)
 	}

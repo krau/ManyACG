@@ -77,11 +77,16 @@ func Init(ctx context.Context, cfg runtimecfg.VisionConfig) (Engine, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("object model %s is not a regular file: %s", spec.Detector, path)
 	}
-	if spec.SHA256 != "" {
-		if err := verifySHA256(path, spec.SHA256); err != nil {
-			return nil, fmt.Errorf("object model %s: %w", spec.Detector, err)
-		}
+	actualSHA256, err := fileSHA256(path)
+	if err != nil {
+		return nil, fmt.Errorf("object model %s: %w", spec.Detector, err)
 	}
+	if spec.SHA256 != "" && actualSHA256 != spec.SHA256 {
+		return nil, fmt.Errorf("object model %s: sha256 mismatch: got %s, expected %s",
+			spec.Detector, actualSHA256, spec.SHA256)
+	}
+	spec.SHA256 = actualSHA256
+	spec.Revision = actualSHA256
 
 	runtimePath := cfg.RuntimePath
 	if runtimePath == "" {
@@ -91,11 +96,7 @@ func Init(ctx context.Context, cfg runtimecfg.VisionConfig) (Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("initialize ONNX Runtime from %s: %w", runtimePath, err)
 	}
-	pipelineVersion, err := PipelineVersion(cfg)
-	if err != nil {
-		engine.Close()
-		return nil, err
-	}
+	pipelineVersion := pipelineVersionForSpecs(cfg, []modelSpec{spec})
 	sessionConfig := detectorSessionConfig{
 		intraOpThreads:    cfg.IntraOpThreads,
 		executionProvider: cfg.ExecutionProvider,
