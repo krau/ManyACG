@@ -138,3 +138,43 @@ func TestQueueDoesNotReuseGenerationAfterCancel(t *testing.T) {
 		t.Fatal("new attempt was rejected")
 	}
 }
+
+func TestQueueActiveLenAndWaitForCapacity(t *testing.T) {
+	queue := New()
+	pic1, pic2 := ouid.New(), ouid.New()
+	queue.Enqueue(Source{PictureID: pic1, PipelineVersion: "v1", SourceFingerprint: "s1"})
+	queue.Enqueue(Source{PictureID: pic2, PipelineVersion: "v1", SourceFingerprint: "s2"})
+	if queue.ActiveLen() != 2 {
+		t.Fatalf("ActiveLen = %d, want 2", queue.ActiveLen())
+	}
+
+	// Capacity is full (active=2 >= maxActive=2): WaitForCapacity should block until a job finishes or fails permanently.
+	done := make(chan error, 1)
+	go func() {
+		done <- queue.WaitForCapacity(context.Background(), 2)
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("WaitForCapacity returned early: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	attempt, err := queue.Next(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !queue.Fail(attempt, errors.New("permanent"), 1, 0) {
+		t.Fatal("permanent fail rejected")
+	}
+	if queue.ActiveLen() != 1 {
+		t.Fatalf("ActiveLen after permanent fail = %d, want 1", queue.ActiveLen())
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitForCapacity returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitForCapacity did not unblock after active count dropped")
+	}
+}

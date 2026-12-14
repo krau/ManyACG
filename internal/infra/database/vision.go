@@ -22,7 +22,9 @@ func (d *DB) GetVisionPictureSources(ctx context.Context, pipelineVersion string
 		limit = 100
 	}
 	var pictures []*entity.Picture
-	query := d.db.WithContext(ctx).Model(&entity.Picture{})
+	query := d.db.WithContext(ctx).
+		Model(&entity.Picture{}).
+		Select("id", "artwork_id", "phash", "original")
 	if !after.IsZero() {
 		query = query.Where("id > ?", after)
 	}
@@ -38,6 +40,7 @@ func (d *DB) GetVisionPictureSources(ctx context.Context, pipelineVersion string
 	}
 	var results []*entity.PictureVisionResult
 	if err := d.db.WithContext(ctx).
+		Select("picture_id", "pipeline_version", "source_fingerprint").
 		Where("picture_id IN ?", pictureIDs).
 		Find(&results).Error; err != nil {
 		return nil, ouid.OUID{}, err

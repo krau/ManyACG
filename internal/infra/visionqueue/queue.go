@@ -298,6 +298,49 @@ func (q *Queue) Len() int {
 	return len(q.jobs)
 }
 
+// ActiveLen returns the number of pending or running jobs (excluding permanently failed jobs).
+func (q *Queue) ActiveLen() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.activeLenLocked()
+}
+
+// WaitForCapacity blocks until ActiveLen drops below maxActive, ctx is canceled, or the queue closes.
+func (q *Queue) WaitForCapacity(ctx context.Context, maxActive int) error {
+	if maxActive <= 0 {
+		return nil
+	}
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return ErrClosed
+		}
+		if q.activeLenLocked() < maxActive {
+			q.mu.Unlock()
+			return nil
+		}
+		notify := q.notify
+		q.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-notify:
+		}
+	}
+}
+
+func (q *Queue) activeLenLocked() int {
+	active := 0
+	for _, item := range q.jobs {
+		if item.status != StatusFailed {
+			active++
+		}
+	}
+	return active
+}
+
 func (q *Queue) Close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()

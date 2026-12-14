@@ -144,9 +144,19 @@ func runVisionScanner(ctx context.Context, cfg runtimecfg.VisionConfig, serv *se
 
 func scanVisionPictures(ctx context.Context, cfg runtimecfg.VisionConfig, serv *service.Service) error {
 	batch := max(1, cfg.EnqueueBatchSize)
+	maxActive := max(batch*4, 1000)
+	queue := serv.VisionQueue()
 	var cursor ouid.OUID
 	total := 0
 	for {
+		if queue != nil {
+			if err := queue.WaitForCapacity(ctx, maxActive); err != nil {
+				if errors.Is(err, visionqueue.ErrClosed) {
+					return nil
+				}
+				return err
+			}
+		}
 		enqueued, next, err := serv.BackfillVisionPictures(ctx, cursor, batch)
 		if err != nil {
 			return err
