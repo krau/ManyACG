@@ -55,10 +55,25 @@ func (d *DB) AddVector(ctx context.Context, tx *sql.Tx, id int64, vector []byte)
 }
 
 func (d *DB) AddVectorStats(ctx context.Context, tx *sql.Tx, id int64, vectorCount int64) error {
-	_, err := tx.ExecContext(ctx,
-		`INSERT INTO vector_stats (id, vector_count, total_vector_count)
-		 VALUES (?, ?, COALESCE((SELECT MAX(total_vector_count) FROM vector_stats), 0) + ?)`,
-		id, vectorCount, vectorCount)
+	var curMax int64
+	err := tx.QueryRowContext(ctx, `SELECT v FROM meta WHERE k = 'max_vector_id'`).Scan(&curMax)
+	if errors.Is(err, sql.ErrNoRows) {
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(total_vector_count), 0) FROM vector_stats`).Scan(&curMax); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	newTotal := curMax + vectorCount
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO meta (k, v) VALUES ('max_vector_id', ?)
+		 ON CONFLICT(k) DO UPDATE SET v = excluded.v`, newTotal); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO vector_stats (id, vector_count, total_vector_count) VALUES (?, ?, ?)`,
+		id, vectorCount, newTotal)
 	return err
 }
 
@@ -105,6 +120,18 @@ func (d *DB) GetVectorsUnindexed(ctx context.Context, limit, offset int64) ([]Ve
 		`SELECT v.id, v.vector, s.total_vector_count
 		 FROM vector v JOIN vector_stats s ON v.id = s.id
 		 WHERE s.indexed = 0 ORDER BY v.id ASC LIMIT ? OFFSET ?`, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanVectorRows(rows)
+}
+
+func (d *DB) GetVectorsUnindexedAfter(ctx context.Context, afterID, limit int64) ([]VectorRow, error) {
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT v.id, v.vector, s.total_vector_count
+		 FROM vector v JOIN vector_stats s ON v.id = s.id
+		 WHERE s.indexed = 0 AND v.id > ? ORDER BY v.id ASC LIMIT ?`, afterID, limit)
 	if err != nil {
 		return nil, err
 	}

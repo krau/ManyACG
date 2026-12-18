@@ -129,11 +129,12 @@ func (m *IMDB) BuildIndex(ctx context.Context, opts BuildOptions) error {
 		return nil
 	}
 
+	var lastID int64
 	for {
 		if ctx.Err() != nil {
 			return fmt.Errorf("build: cancelled: %w", ctx.Err())
 		}
-		rows, err := m.db.GetVectorsUnindexed(ctx, int64(dbReadChunk), int64(len(batchImageIDs)))
+		rows, err := m.db.GetVectorsUnindexedAfter(ctx, lastID, int64(dbReadChunk))
 		if err != nil {
 			return fmt.Errorf("build: read unindexed: %w", err)
 		}
@@ -141,6 +142,7 @@ func (m *IMDB) BuildIndex(ctx context.Context, opts BuildOptions) error {
 			break
 		}
 		for _, r := range rows {
+			lastID = r.ID
 			batchImageIDs = append(batchImageIDs, r.ID)
 			n := len(r.Vector) / m.codeSize
 			features := make([][]byte, n)

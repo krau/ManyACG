@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/krau/ManyACG/internal/infra/imseek/config"
 	"github.com/krau/ManyACG/internal/infra/imseek/index"
@@ -18,6 +19,7 @@ import (
 type Backend struct {
 	confDir  string
 	codeSize int
+	mu       sync.Mutex
 }
 
 func New(confDir string, codeSize int) *Backend {
@@ -47,9 +49,35 @@ func (b *Backend) countShards() int {
 	return n
 }
 
-func (b *Backend) CountShards() int { return b.countShards() }
+func (b *Backend) CountShards() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.countShards()
+}
+
+func (b *Backend) ClearInvlists() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if err := os.Remove(b.invlistsPath()); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("clear invlists: remove main: %w", err)
+	}
+	matches, err := filepath.Glob(filepath.Join(b.confDir, "invlists.[0-9]*"))
+	if err != nil {
+		return fmt.Errorf("clear invlists: glob shards: %w", err)
+	}
+	for _, m := range matches {
+		if err := os.Remove(m); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("clear invlists: remove %s: %w", filepath.Base(m), err)
+		}
+	}
+	return nil
+}
 
 func (b *Backend) Compact() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	nShards := b.countShards()
 	if nShards == 0 {
 		return nil
@@ -84,7 +112,14 @@ func (b *Backend) Compact() error {
 	if err != nil {
 		return fmt.Errorf("compact: vstack: %w", err)
 	}
-	tmpPath := b.invlistsPath() + ".compact"
+	tmpFile, err := os.CreateTemp(b.confDir, ".invlists-compact-*")
+	if err != nil {
+		return fmt.Errorf("compact: temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	tmpFile.Close()
+	defer os.Remove(tmpPath)
+
 	if err := invlists.Save(v, tmpPath, b.codeSize, 3); err != nil {
 		return fmt.Errorf("compact: save: %w", err)
 	}
@@ -111,6 +146,9 @@ func (b *Backend) DeleteVectors(_ context.Context, lo, hi uint64) error {
 	if lo > hi {
 		return nil
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	if _, err := os.Stat(b.invlistsPath()); err == nil {
 		if err := filterInvlistsFile(b.invlistsPath(), b.codeSize, lo, hi); err != nil {
 			return fmt.Errorf("local delete main invlists: %w", err)
@@ -133,12 +171,12 @@ func filterInvlistsFile(path string, codeSize int, lo, hi uint64) error {
 	if err != nil {
 		return err
 	}
-	defer od.Close()
-
-	arr := invlists.NewArray(od.NList())
-	for listNo := 0; listNo < od.NList(); listNo++ {
+	nlist := od.NList()
+	arr := invlists.NewArray(nlist)
+	for listNo := 0; listNo < nlist; listNo++ {
 		ids, codes, err := od.GetList(listNo)
 		if err != nil {
+			od.Close()
 			return err
 		}
 		for j, id := range ids {
@@ -148,11 +186,10 @@ func filterInvlistsFile(path string, codeSize int, lo, hi uint64) error {
 			arr.AddEntry(listNo, id, codes[j])
 		}
 	}
-	tmp := path + ".del"
-	if err := invlists.Save(arr, tmp, codeSize, 3); err != nil {
+	if err := od.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return invlists.Save(arr, path, codeSize, 3)
 }
 
 func (b *Backend) Train(_ context.Context, samples [][]byte, opts index.TrainOptions) (index.TrainResult, error) {
@@ -176,7 +213,10 @@ func (b *Backend) Train(_ context.Context, samples [][]byte, opts index.TrainOpt
 	}
 
 	q := quantizer.New(st.Centroids)
-	if err := q.Save(b.quantizerPath()); err != nil {
+	b.mu.Lock()
+	err := q.Save(b.quantizerPath())
+	b.mu.Unlock()
+	if err != nil {
 		return index.TrainResult{}, err
 	}
 	return index.TrainResult{
@@ -295,11 +335,15 @@ func (bl *builder) Flush(_ context.Context) error {
 	if !bl.pending {
 		return nil
 	}
-	subPath := bl.backend.subIndexPath(bl.subIndex)
-	if err := invlists.Save(bl.il, subPath, bl.backend.codeSize, 1); err != nil {
+	bl.backend.mu.Lock()
+	subIdx := bl.backend.countShards()
+	subPath := bl.backend.subIndexPath(subIdx)
+	err := invlists.Save(bl.il, subPath, bl.backend.codeSize, 1)
+	bl.backend.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	bl.subIndex++
+	bl.subIndex = subIdx + 1
 	bl.il = invlists.NewArray(bl.nlist)
 	bl.idx = ivf.New(bl.q, bl.il, 0)
 	bl.pending = false
@@ -307,7 +351,9 @@ func (bl *builder) Flush(_ context.Context) error {
 }
 
 func (bl *builder) Commit(_ context.Context) error {
-	return bl.commitShards(bl.subIndex)
+	bl.backend.mu.Lock()
+	defer bl.backend.mu.Unlock()
+	return bl.commitShards(bl.backend.countShards())
 }
 
 func (bl *builder) Close() error { return nil }
@@ -354,7 +400,17 @@ func (bl *builder) mergeIntoNew(nSub int, finalPath string) error {
 		}
 		return fmt.Errorf("merge: vstack: %w", err)
 	}
-	tmpMerged := finalPath + ".merged"
+	tmpFile, err := os.CreateTemp(bl.backend.confDir, ".invlists-merged-*")
+	if err != nil {
+		for _, c := range closers {
+			c.Close()
+		}
+		return fmt.Errorf("merge: temp file: %w", err)
+	}
+	tmpMerged := tmpFile.Name()
+	tmpFile.Close()
+	defer os.Remove(tmpMerged)
+
 	if err := invlists.Save(v, tmpMerged, bl.backend.codeSize, 3); err != nil {
 		for _, c := range closers {
 			c.Close()

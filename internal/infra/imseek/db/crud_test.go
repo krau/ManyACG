@@ -100,3 +100,65 @@ func TestGetImage(t *testing.T) {
 		t.Fatalf("expected ErrNoRows, got %v", err)
 	}
 }
+
+func TestAddVectorStatsMonotonicAfterDeleteTail(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+
+	add := func(b byte, n int64) int64 {
+		tx, err := d.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := d.AddImage(ctx, tx, []byte{b, 1, 2, 3}, "/img", "", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.AddVector(ctx, tx, id, make([]byte, n*32)); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.AddVectorStats(ctx, tx, id, n); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	id1 := add(1, 10)
+	id2 := add(2, 10)
+	rng2, err := d.GetVectorIDRange(ctx, id2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rng2.Lo != 11 || rng2.Hi != 20 {
+		t.Fatalf("id2 range = %+v want [11,20]", rng2)
+	}
+
+	// Delete the tail image (id2); next image must NOT reuse [11,20].
+	if _, err := d.DeleteImage(ctx, id2); err != nil {
+		t.Fatal(err)
+	}
+	id3 := add(3, 5)
+	rng3, err := d.GetVectorIDRange(ctx, id3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rng3.Lo <= rng2.Hi {
+		t.Fatalf("vector id range regressed after tail delete: id3=%+v overlaps deleted id2=%+v", rng3, rng2)
+	}
+	if rng3.Lo != 21 || rng3.Hi != 25 {
+		t.Fatalf("id3 range = %+v want [21,25]", rng3)
+	}
+
+	// Verify cursor pagination returns unindexed rows in ascending ID order.
+	rows, err := d.GetVectorsUnindexedAfter(ctx, 0, 1)
+	if err != nil || len(rows) != 1 || rows[0].ID != id1 {
+		t.Fatalf("first page = %+v err=%v want id=%d", rows, err, id1)
+	}
+	rows, err = d.GetVectorsUnindexedAfter(ctx, rows[0].ID, 10)
+	if err != nil || len(rows) != 1 || rows[0].ID != id3 {
+		t.Fatalf("second page = %+v err=%v want id=%d", rows, err, id3)
+	}
+}

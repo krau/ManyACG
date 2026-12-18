@@ -2,11 +2,14 @@ package app
 
 import (
 	"context"
+	"errors"
+	"strings"
 
 	"github.com/duke-git/lancet/v2/retry"
 	"github.com/krau/ManyACG/internal/model/dto"
 	"github.com/krau/ManyACG/internal/repo"
 	"github.com/krau/ManyACG/internal/service"
+	"github.com/krau/ManyACG/internal/shared/errs"
 	"github.com/krau/ManyACG/pkg/log"
 )
 
@@ -45,10 +48,18 @@ func indexArtworkPictures(ctx context.Context, serv *service.Service, payload *d
 	for _, p := range payload.Pictures {
 		pic, err := serv.GetPictureByID(ctx, p.ID)
 		if err != nil {
+			if errors.Is(err, errs.ErrRecordNotFound) {
+				log.Debug("imseek skip missing picture", "picture_id", p.ID)
+				continue
+			}
 			log.Error("imseek load picture failed", "picture_id", p.ID, "err", err)
 			return err
 		}
 		if err := serv.IndexPictureForImseek(ctx, pic); err != nil {
+			if strings.Contains(err.Error(), "too few keypoints") {
+				log.Debug("imseek skip low-feature picture", "picture_id", p.ID, "err", err)
+				continue
+			}
 			log.Error("imseek index picture failed", "picture_id", p.ID, "err", err)
 			return err
 		}

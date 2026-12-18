@@ -104,13 +104,17 @@ type engine struct {
 	db  *imdb.IMDB
 	ext *orb.Extractor
 
+	opMu sync.Mutex
+
 	searchMu sync.RWMutex
 	searcher index.Searcher
 
 	buildMu   sync.Mutex
 	building  bool
 	pending   bool
+	closed    bool
 	buildTmr  *time.Timer
+	buildWG   sync.WaitGroup
 	closeOnce sync.Once
 }
 
@@ -160,15 +164,30 @@ func Init(ctx context.Context, cfg Config) (Engine, error) {
 
 func (e *engine) Enabled() bool { return true }
 
+func (e *engine) isClosed() bool {
+	e.buildMu.Lock()
+	c := e.closed
+	e.buildMu.Unlock()
+	return c
+}
+
 func (e *engine) Close() error {
 	var err error
 	e.closeOnce.Do(func() {
 		e.buildMu.Lock()
+		e.closed = true
+		e.pending = false
 		if e.buildTmr != nil {
 			e.buildTmr.Stop()
 			e.buildTmr = nil
 		}
 		e.buildMu.Unlock()
+
+		e.buildWG.Wait()
+
+		e.opMu.Lock()
+		defer e.opMu.Unlock()
+
 		e.searchMu.Lock()
 		if e.searcher != nil {
 			_ = e.searcher.Close()
@@ -199,48 +218,66 @@ func (e *engine) IndexPicture(ctx context.Context, pictureID, artworkID ouid.OUI
 	}
 	sum := blake3.Sum256(imageBytes)
 
+	// Decode once and share between perceptual hashing and ORB extraction.
+	decoded, _, err := image.Decode(bytes.NewReader(imageBytes))
+	if err != nil {
+		return fmt.Errorf("imseek decode: %w", err)
+	}
+	phashStr, dhashStr, phErr := computePerceptualHashesFromImage(decoded)
+	if phErr != nil {
+		log.Debug("imseek perceptual hash failed, indexing without near-dup skip", "err", phErr)
+	}
+	descs := e.ext.Detect(decoded)
+	if len(descs) < 4 {
+		return fmt.Errorf("imseek: too few keypoints (%d)", len(descs))
+	}
+
+	e.opMu.Lock()
+	if e.isClosed() {
+		e.opMu.Unlock()
+		return errors.New("imseek: engine closed")
+	}
+
 	if id, ok, err := e.db.CheckHash(ctx, sum[:]); err != nil {
+		e.opMu.Unlock()
 		return fmt.Errorf("imseek check hash: %w", err)
 	} else if ok {
 		if img, err := e.db.GetImage(ctx, id); err == nil && img.Path != path {
+			e.opMu.Unlock()
 			log.Debug("imseek skip exact blake3 dup", "path", path, "existing", img.Path)
 			return nil
 		}
 	}
 
-	phashStr, dhashStr, err := computePerceptualHashes(imageBytes)
-	if err != nil {
-		log.Debug("imseek perceptual hash failed, indexing without near-dup skip", "err", err)
-	} else if existing, ok, err := e.db.FindByExactPerceptualHash(ctx, phashStr, dhashStr, path); err != nil {
-		return fmt.Errorf("imseek near-dup check: %w", err)
-	} else if ok {
-		log.Debug("imseek skip exact phash+dhash dup", "path", path, "existing", existing)
-		return nil
+	if phErr == nil {
+		if existing, ok, err := e.db.FindByExactPerceptualHash(ctx, phashStr, dhashStr, path); err != nil {
+			e.opMu.Unlock()
+			return fmt.Errorf("imseek near-dup check: %w", err)
+		} else if ok {
+			e.opMu.Unlock()
+			log.Debug("imseek skip exact phash+dhash dup", "path", path, "existing", existing)
+			return nil
+		}
 	}
 
-	descs, err := e.ext.DetectBytes(imageBytes)
-	if err != nil {
-		return fmt.Errorf("imseek extract: %w", err)
+	if err := e.db.DeleteImageByPath(ctx, path); err != nil {
+		e.opMu.Unlock()
+		return fmt.Errorf("imseek delete existing: %w", err)
 	}
-	if len(descs) < 4 {
-		return fmt.Errorf("imseek: too few keypoints (%d)", len(descs))
-	}
-	_ = e.db.DeleteImageByPath(ctx, path)
 
 	if _, err := e.db.AddImage(ctx, sum[:], path, artworkHex, phashStr, dhashStr, descs); err != nil {
+		e.opMu.Unlock()
 		return fmt.Errorf("imseek add: %w", err)
 	}
+	e.opMu.Unlock()
+
 	if e.cfg.AutoBuild {
 		e.scheduleBuild()
 	}
 	return nil
 }
 
-func computePerceptualHashes(imageBytes []byte) (phash, dhash string, err error) {
-	img, _, err := image.Decode(bytes.NewReader(imageBytes))
-	if err != nil {
-		return "", "", err
-	}
+func computePerceptualHashesFromImage(img image.Image) (phash, dhash string, err error) {
 	p, err := goimagehash.PerceptionHash(img)
 	if err != nil {
 		return "", "", err
@@ -255,6 +292,11 @@ func computePerceptualHashes(imageBytes []byte) (phash, dhash string, err error)
 func (e *engine) DeletePicture(ctx context.Context, pictureID ouid.OUID) error {
 	if pictureID.IsZero() {
 		return nil
+	}
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	if e.isClosed() {
+		return errors.New("imseek: engine closed")
 	}
 	if err := e.db.DeleteImageByPath(ctx, pictureID.Hex()); err != nil {
 		return err
@@ -333,6 +375,15 @@ func (e *engine) searchOpts(o SearchOpts) config.SearchOptions {
 }
 
 func (e *engine) Train(ctx context.Context, opts TrainOpts) error {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	if e.isClosed() {
+		return errors.New("imseek: engine closed")
+	}
+	return e.trainLocked(ctx, opts)
+}
+
+func (e *engine) trainLocked(ctx context.Context, opts TrainOpts) error {
 	if e.db.Backend().Trained(ctx) && !opts.Force {
 		return nil
 	}
@@ -379,6 +430,15 @@ func (e *engine) Train(ctx context.Context, opts TrainOpts) error {
 }
 
 func (e *engine) Build(ctx context.Context) error {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	if e.isClosed() {
+		return errors.New("imseek: engine closed")
+	}
+	return e.buildLocked(ctx)
+}
+
+func (e *engine) buildLocked(ctx context.Context) error {
 	if !e.db.Backend().Trained(ctx) {
 		return errors.New("imseek build: not trained (run train first)")
 	}
@@ -401,13 +461,27 @@ func (e *engine) Build(ctx context.Context) error {
 }
 
 func (e *engine) Rebuild(ctx context.Context) error {
-	if err := e.Train(ctx, TrainOpts{Force: true}); err != nil {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	if e.isClosed() {
+		return errors.New("imseek: engine closed")
+	}
+	return e.rebuildLocked(ctx)
+}
+
+func (e *engine) rebuildLocked(ctx context.Context) error {
+	if err := e.trainLocked(ctx, TrainOpts{Force: true}); err != nil {
 		return err
+	}
+	if cleaner, ok := e.db.Backend().(interface{ ClearInvlists() error }); ok {
+		if err := cleaner.ClearInvlists(); err != nil {
+			return fmt.Errorf("imseek rebuild clear: %w", err)
+		}
 	}
 	if err := e.forceUnindexed(ctx); err != nil {
 		return err
 	}
-	return e.Build(ctx)
+	return e.buildLocked(ctx)
 }
 
 func (e *engine) Status(ctx context.Context) (Status, error) {
@@ -448,6 +522,9 @@ func autoNList(totalVecs int64) int {
 func (e *engine) scheduleBuild() {
 	e.buildMu.Lock()
 	defer e.buildMu.Unlock()
+	if e.closed {
+		return
+	}
 	if e.building {
 		e.pending = true
 		return
@@ -459,35 +536,47 @@ func (e *engine) scheduleBuild() {
 	e.buildTmr = time.AfterFunc(time.Duration(e.cfg.BuildDebounceSec)*time.Second, func() {
 		e.buildMu.Lock()
 		e.buildTmr = nil
+		closed := e.closed
 		e.buildMu.Unlock()
-		e.runBuild()
+		if !closed {
+			e.runBuild()
+		}
 	})
 }
 
 func (e *engine) runBuild() {
 	e.buildMu.Lock()
-	if e.building {
+	if e.closed || e.building {
 		e.buildMu.Unlock()
 		return
 	}
 	e.building = true
 	e.pending = false
+	e.buildWG.Add(1)
 	e.buildMu.Unlock()
 
 	go func() {
+		defer e.buildWG.Done()
 		defer func() {
 			e.buildMu.Lock()
 			e.building = false
-			need := e.pending
+			need := e.pending && !e.closed
 			e.pending = false
 			e.buildMu.Unlock()
 			if need {
 				e.runBuild()
 			}
 		}()
+
+		e.opMu.Lock()
+		defer e.opMu.Unlock()
+		if e.isClosed() {
+			return
+		}
+
 		ctx := context.Background()
 		if !e.db.Backend().Trained(ctx) {
-			if err := e.Rebuild(ctx); err != nil {
+			if err := e.rebuildLocked(ctx); err != nil {
 				log.Error("imseek rebuild failed", "err", err)
 			}
 			return

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 var magic = [8]byte{'I', 'M', 'H', 'N', 'S', 'W', '0', '1'}
@@ -14,11 +15,11 @@ func (h *HNSW) Save(path string) error {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(filepath.Dir(path), ".hnsw-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	w := bufio.NewWriter(f)
 
 	codeSize := 0
@@ -77,11 +78,18 @@ func (h *HNSW) Save(path string) error {
 	if err := w.Flush(); err != nil {
 		return closeErr(f, tmp, err)
 	}
+	if err := f.Sync(); err != nil {
+		return closeErr(f, tmp, err)
+	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func closeErr(f *os.File, tmp string, err error) error {
@@ -126,6 +134,9 @@ func Load(path string) (*HNSW, error) {
 		M: int(vals[0]), M0: int(vals[1]), EfConstruction: int(vals[2]),
 		EfSearch: int(vals[3]), MaxLayer: int(vals[4]), Seed: seed,
 	}
+	if p.M <= 1 || p.M0 <= 0 || p.MaxLayer < 0 || p.MaxLayer > 64 {
+		return nil, fmt.Errorf("hnsw: invalid params M=%d M0=%d MaxLayer=%d", p.M, p.M0, p.MaxLayer)
+	}
 	h := New(p)
 
 	codeSize, err := readU32()
@@ -136,8 +147,14 @@ func Load(path string) (*HNSW, error) {
 	if err != nil {
 		return nil, err
 	}
+	if codeSize > 1<<16 || nVec > 1<<24 {
+		return nil, fmt.Errorf("hnsw: invalid dimensions codeSize=%d nVec=%d", codeSize, nVec)
+	}
 	if err := binary.Read(r, binary.LittleEndian, &h.entryPoint); err != nil {
 		return nil, err
+	}
+	if (nVec == 0 && h.entryPoint != -1) || (nVec > 0 && (h.entryPoint < 0 || uint32(h.entryPoint) >= nVec)) {
+		return nil, fmt.Errorf("hnsw: invalid entryPoint %d for nVec %d", h.entryPoint, nVec)
 	}
 	var maxLevel int32
 	if err := binary.Read(r, binary.LittleEndian, &maxLevel); err != nil {
@@ -160,16 +177,25 @@ func Load(path string) (*HNSW, error) {
 		if err != nil {
 			return nil, err
 		}
+		if nLayers > uint32(p.MaxLayer)+2 {
+			return nil, fmt.Errorf("hnsw: node %d invalid layer count %d", i, nLayers)
+		}
 		layers := make([][]uint32, nLayers)
 		for l := range layers {
 			nLinks, err := readU32()
 			if err != nil {
 				return nil, err
 			}
+			if nLinks > nVec {
+				return nil, fmt.Errorf("hnsw: node %d layer %d invalid link count %d", i, l, nLinks)
+			}
 			links := make([]uint32, nLinks)
 			for j := range links {
 				if links[j], err = readU32(); err != nil {
 					return nil, err
+				}
+				if links[j] >= nVec {
+					return nil, fmt.Errorf("hnsw: node %d layer %d link %d out of range", i, l, links[j])
 				}
 			}
 			layers[l] = links

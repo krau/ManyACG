@@ -3,9 +3,12 @@ package invlists
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -25,21 +28,32 @@ import (
 //	  [split .. size)   zstd-compressed codes (listLen[i]*codeSize raw bytes)
 //
 // Empty lists are skipped; their header entries remain zero.
-const headerFixed = 16 // nlist u64 + codeSize u64
+const (
+	headerFixed = 16 // nlist u64 + codeSize u64
+	maxNList    = 1 << 24
+	maxCodeSize = 1 << 16
+)
 
 func Save(il InvertedLists, path string, codeSize, level int) error {
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	nlist := il.NList()
+	if nlist <= 0 || nlist > maxNList {
+		return fmt.Errorf("invlists save: invalid nlist %d", nlist)
+	}
+	if codeSize <= 0 || codeSize > maxCodeSize {
+		return fmt.Errorf("invlists save: invalid codeSize %d", codeSize)
+	}
+
+	f, err := os.CreateTemp(filepath.Dir(path), ".invlists-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	cleanup := func(e error) error {
 		f.Close()
 		os.Remove(tmp)
 		return e
 	}
 
-	nlist := il.NList()
 	listLen := make([]uint64, nlist)
 	listOffset := make([]uint64, nlist)
 	listSize := make([]uint64, nlist)
@@ -67,6 +81,9 @@ func Save(il InvertedLists, path string, codeSize, level int) error {
 		}
 		if len(ids) == 0 {
 			continue
+		}
+		if len(ids) != len(codes) {
+			return cleanup(fmt.Errorf("invlists save: list %d ids/codes length mismatch (%d vs %d)", i, len(ids), len(codes)))
 		}
 		if cap(idBuf) < len(ids)*8 {
 			idBuf = make([]byte, len(ids)*8)
@@ -118,11 +135,18 @@ func Save(il InvertedLists, path string, codeSize, level int) error {
 	if err := hw.Flush(); err != nil {
 		return cleanup(err)
 	}
+	if err := f.Sync(); err != nil {
+		return cleanup(err)
+	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 type OnDisk struct {
@@ -132,8 +156,11 @@ type OnDisk struct {
 	listOffset []uint64
 	listSize   []uint64
 	listSplit  []uint64
-	file       *os.File
-	dec        *zstd.Decoder
+
+	mu     sync.RWMutex
+	closed bool
+	file   *os.File
+	dec    *zstd.Decoder
 }
 
 func LoadOnDisk(path string) (*OnDisk, error) {
@@ -150,6 +177,14 @@ func LoadOnDisk(path string) (*OnDisk, error) {
 	if err := binary.Read(r, binary.LittleEndian, &codeSize); err != nil {
 		f.Close()
 		return nil, err
+	}
+	if nlist == 0 || nlist > maxNList {
+		f.Close()
+		return nil, fmt.Errorf("invlists load %s: invalid nlist %d", path, nlist)
+	}
+	if codeSize == 0 || codeSize > maxCodeSize {
+		f.Close()
+		return nil, fmt.Errorf("invlists load %s: invalid codeSize %d", path, codeSize)
 	}
 	dec, err := zstd.NewReader(nil)
 	if err != nil {
@@ -168,6 +203,7 @@ func LoadOnDisk(path string) (*OnDisk, error) {
 	}
 	for _, arr := range [][]uint64{od.listLen, od.listOffset, od.listSize, od.listSplit} {
 		if err := binary.Read(r, binary.LittleEndian, arr); err != nil {
+			dec.Close()
 			f.Close()
 			return nil, err
 		}
@@ -179,9 +215,17 @@ func (o *OnDisk) CodeSize() int { return o.codeSize }
 
 func (o *OnDisk) NList() int { return o.nlist }
 
-func (o *OnDisk) ListLen(listNo int) int { return int(o.listLen[listNo]) }
+func (o *OnDisk) ListLen(listNo int) int {
+	if listNo < 0 || listNo >= o.nlist {
+		return 0
+	}
+	return int(o.listLen[listNo])
+}
 
 func (o *OnDisk) GetList(listNo int) ([]uint64, [][]byte, error) {
+	if listNo < 0 || listNo >= o.nlist {
+		return nil, nil, fmt.Errorf("list %d out of range [0,%d)", listNo, o.nlist)
+	}
 	n := int(o.listLen[listNo])
 	if n == 0 {
 		return nil, nil, nil
@@ -189,6 +233,15 @@ func (o *OnDisk) GetList(listNo int) ([]uint64, [][]byte, error) {
 	size := int(o.listSize[listNo])
 	offset := int64(o.listOffset[listNo])
 	split := int(o.listSplit[listNo])
+	if size < 0 || split < 0 || split > size {
+		return nil, nil, fmt.Errorf("corrupt list %d header: size=%d split=%d", listNo, size, split)
+	}
+
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if o.closed || o.file == nil || o.dec == nil {
+		return nil, nil, errors.New("invlists: closed")
+	}
 
 	buf := make([]byte, size)
 	if _, err := o.file.ReadAt(buf, offset); err != nil {
@@ -199,9 +252,15 @@ func (o *OnDisk) GetList(listNo int) ([]uint64, [][]byte, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("decompress ids list %d: %w", listNo, err)
 	}
+	if len(idBytes) < n*8 {
+		return nil, nil, fmt.Errorf("corrupt ids list %d: got %d bytes, need %d", listNo, len(idBytes), n*8)
+	}
 	codeBytes, err := o.dec.DecodeAll(buf[split:], make([]byte, 0, n*o.codeSize))
 	if err != nil {
 		return nil, nil, fmt.Errorf("decompress codes list %d: %w", listNo, err)
+	}
+	if len(codeBytes) < n*o.codeSize {
+		return nil, nil, fmt.Errorf("corrupt codes list %d: got %d bytes, need %d", listNo, len(codeBytes), n*o.codeSize)
 	}
 
 	ids := make([]uint64, n)
@@ -216,9 +275,20 @@ func (o *OnDisk) GetList(listNo int) ([]uint64, [][]byte, error) {
 }
 
 func (o *OnDisk) Close() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return nil
+	}
+	o.closed = true
 	if o.dec != nil {
 		o.dec.Close()
 		o.dec = nil
 	}
-	return o.file.Close()
+	if o.file != nil {
+		err := o.file.Close()
+		o.file = nil
+		return err
+	}
+	return nil
 }

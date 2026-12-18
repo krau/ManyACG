@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS vector (
     id     INTEGER PRIMARY KEY,
     vector BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meta (
+    k TEXT PRIMARY KEY,
+    v INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_vector_stats_total_vector_count ON vector_stats (total_vector_count);
 CREATE INDEX IF NOT EXISTS idx_vector_stats_indexed ON vector_stats (indexed);
 CREATE INDEX IF NOT EXISTS idx_image_path ON image (path);
@@ -51,6 +55,7 @@ func Open(dir string, wal bool) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	sqlDB.SetMaxOpenConns(1)
 	if _, err := sqlDB.ExecContext(context.Background(), schema); err != nil {
 		sqlDB.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
