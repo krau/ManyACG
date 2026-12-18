@@ -131,17 +131,21 @@ func (s *PGStore) Search(ctx context.Context, modelVersion string, vec []float32
 		q := fmt.Sprintf(`
 			SELECT picture_id, artwork_id, (1.0 - (embedding::halfvec(%d) <=> ?::halfvec(%d))) AS similarity
 			FROM picture_embeddings
-			WHERE model_version = ? AND dim = ?
+			WHERE model_version = ? AND dim = %d
 			  AND (1.0 - (embedding::halfvec(%d) <=> ?::halfvec(%d))) >= ?
 			ORDER BY embedding::halfvec(%d) <=> ?::halfvec(%d) ASC
-			LIMIT ?`, dim, dim, dim, dim, dim, dim)
-		err = s.db.WithContext(ctx).Raw(q, vecLit, modelVersion, dim, vecLit, opts.MinScore, vecLit, count).Scan(&rows).Error
+			LIMIT ?`, dim, dim, dim, dim, dim, dim, dim)
+		err = s.db.WithContext(ctx).Raw(q, vecLit, modelVersion, vecLit, opts.MinScore, vecLit, count).Scan(&rows).Error
 	} else {
+		// Embed dim as a literal so PostgreSQL Generic Plan always proves the partial index
+		// predicate (WHERE dim = <dim>), and set hnsw.ef_search + iterative_scan inside a
+		// short transaction so coarse_candidates > 40 is not silently capped by pgvector's default.
+		efSearch := max(coarse, 128)
 		q := fmt.Sprintf(`
 			WITH candidates AS (
 				SELECT picture_id, artwork_id, embedding
 				FROM picture_embeddings
-				WHERE model_version = ? AND dim = ?
+				WHERE model_version = ? AND dim = %d
 				ORDER BY (binary_quantize(embedding::halfvec(%d))::bit(%d)) <~> binary_quantize(?::halfvec(%d))::bit(%d)
 				LIMIT ?
 			)
@@ -149,8 +153,22 @@ func (s *PGStore) Search(ctx context.Context, modelVersion string, vec []float32
 			FROM candidates
 			WHERE (1.0 - (embedding::halfvec(%d) <=> ?::halfvec(%d))) >= ?
 			ORDER BY similarity DESC
-			LIMIT ?`, dim, dim, dim, dim, dim, dim, dim, dim)
-		err = s.db.WithContext(ctx).Raw(q, modelVersion, dim, vecLit, coarse, vecLit, vecLit, opts.MinScore, count).Scan(&rows).Error
+			LIMIT ?`, dim, dim, dim, dim, dim, dim, dim, dim, dim)
+		err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec(fmt.Sprintf(`SET LOCAL hnsw.ef_search = %d`, efSearch)).Error; err != nil {
+				return err
+			}
+			// iterative_scan is available on pgvector >= 0.8; wrap in a savepoint so
+			// older pgvector versions do not abort the enclosing transaction.
+			if tx.Exec(`SAVEPOINT sp_imseek_iter`).Error == nil {
+				if tx.Exec(`SET LOCAL hnsw.iterative_scan = 'relaxed_order'`).Error != nil {
+					_ = tx.Exec(`ROLLBACK TO SAVEPOINT sp_imseek_iter`).Error
+				} else {
+					_ = tx.Exec(`RELEASE SAVEPOINT sp_imseek_iter`).Error
+				}
+			}
+			return tx.Raw(q, modelVersion, vecLit, coarse, vecLit, vecLit, opts.MinScore, count).Scan(&rows).Error
+		})
 	}
 	if err != nil {
 		return nil, fmt.Errorf("imseek pgstore search: %w", err)
@@ -182,16 +200,24 @@ func (s *PGStore) Status(ctx context.Context, modelVersion string, dim int) (Sto
 	).Scan(&st.TotalPictures).Error; err != nil {
 		return StoreStatus{}, err
 	}
-	if err := s.db.WithContext(ctx).Raw(
-		`SELECT COUNT(*) FROM picture_embeddings WHERE model_version = ?`, modelVersion,
-	).Scan(&st.Indexed).Error; err != nil {
-		return StoreStatus{}, err
+	if dim > 0 {
+		if err := s.db.WithContext(ctx).Raw(
+			`SELECT COUNT(*) FROM picture_embeddings WHERE model_version = ? AND dim = ?`, modelVersion, dim,
+		).Scan(&st.Indexed).Error; err != nil {
+			return StoreStatus{}, err
+		}
+	} else {
+		if err := s.db.WithContext(ctx).Raw(
+			`SELECT COUNT(*) FROM picture_embeddings WHERE model_version = ?`, modelVersion,
+		).Scan(&st.Indexed).Error; err != nil {
+			return StoreStatus{}, err
+		}
 	}
 	st.Missing = max(st.TotalPictures-st.Indexed, 0)
 	return st, nil
 }
 
-func (s *PGStore) ListMissingPictures(ctx context.Context, modelVersion string, after ouid.OUID, limit int) ([]ouid.OUID, ouid.OUID, error) {
+func (s *PGStore) ListMissingPictures(ctx context.Context, modelVersion string, dim int, after ouid.OUID, limit int) ([]ouid.OUID, ouid.OUID, error) {
 	if limit <= 0 {
 		limit = 200
 	}
@@ -200,8 +226,12 @@ func (s *PGStore) ListMissingPictures(ctx context.Context, modelVersion string, 
 		Table("pictures AS p").
 		Select("p.id").
 		Joins("LEFT JOIN picture_embeddings AS e ON e.picture_id = p.id").
-		Where("p.artwork_id IS NOT NULL AND p.artwork_id <> ?", zeroID).
-		Where("(e.picture_id IS NULL OR e.model_version <> ?)", modelVersion)
+		Where("p.artwork_id IS NOT NULL AND p.artwork_id <> ?", zeroID)
+	if dim > 0 {
+		q = q.Where("(e.picture_id IS NULL OR e.model_version <> ? OR e.dim <> ?)", modelVersion, dim)
+	} else {
+		q = q.Where("(e.picture_id IS NULL OR e.model_version <> ?)", modelVersion)
+	}
 	if !after.IsZero() {
 		q = q.Where("p.id > ?", after)
 	}

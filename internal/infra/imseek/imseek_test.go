@@ -121,6 +121,30 @@ func TestDecodeEmbedding(t *testing.T) {
 	}
 }
 
+func TestFillResizedNCHWOverwritesTransparentCanvas(t *testing.T) {
+	const sz = 8
+	canvas := image.NewRGBA(image.Rect(0, 0, sz, sz))
+	dst := make([]float32, 3*sz*sz)
+
+	// First draw an opaque white image onto the reused canvas.
+	opaque := image.NewRGBA(image.Rect(0, 0, sz, sz))
+	for y := range sz {
+		for x := range sz {
+			opaque.SetRGBA(x, y, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+		}
+	}
+	fillResizedNCHW(opaque, sz, [3]float32{0, 0, 0}, [3]float32{1, 1, 1}, canvas, dst)
+
+	// Then draw a fully transparent image; draw.Src must overwrite previous white pixels with 0.
+	transparent := image.NewNRGBA(image.Rect(0, 0, sz, sz))
+	fillResizedNCHW(transparent, sz, [3]float32{0, 0, 0}, [3]float32{1, 1, 1}, canvas, dst)
+	for i, v := range dst {
+		if v != 0 {
+			t.Fatalf("expected reused canvas pixel %d to be overwritten to 0, got %f", i, v)
+		}
+	}
+}
+
 func TestEngineLifecycleAndConcurrency(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()

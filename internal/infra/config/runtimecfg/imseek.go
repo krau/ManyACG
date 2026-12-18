@@ -35,10 +35,25 @@ func (c ImseekConfig) Validate() error {
 	if !c.Enable {
 		return nil
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Preset)) {
+	preset := strings.ToLower(strings.TrimSpace(c.Preset))
+	switch preset {
 	case "", "sscd", "custom":
 	default:
 		return fmt.Errorf("imseek.preset must be sscd or custom")
+	}
+	if preset == "custom" && c.InputSize <= 0 {
+		return fmt.Errorf("imseek.input_size must be greater than 0 when imseek.preset is custom")
+	}
+	if c.InputSize < 0 {
+		return fmt.Errorf("imseek.input_size must not be negative")
+	}
+	if c.Dim < 0 || (c.Dim > 0 && (c.Dim < 8 || c.Dim > 4096)) {
+		return fmt.Errorf("imseek.dim must be 0 or in [8, 4096]")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Pooling)) {
+	case "", "direct", "cls", "mean":
+	default:
+		return fmt.Errorf("imseek.pooling must be one of direct, cls, mean")
 	}
 	if strings.TrimSpace(c.ModelPath) == "" {
 		return fmt.Errorf("imseek.model_path is required when imseek.enable is true")
@@ -53,6 +68,15 @@ func (c ImseekConfig) Validate() error {
 	}
 	if c.IntraOpThreads < 0 {
 		return fmt.Errorf("imseek.intra_op_threads must not be negative")
+	}
+	if uint64(c.IdleUnloadSeconds) > maxDurationSeconds-1 {
+		return fmt.Errorf("imseek.idle_unload_seconds is too large")
+	}
+	if c.Count < 0 {
+		return fmt.Errorf("imseek.count must not be negative")
+	}
+	if c.CoarseCandidates < 0 {
+		return fmt.Errorf("imseek.coarse_candidates must not be negative")
 	}
 	if c.MinScore < 0 || c.MinScore > 1 {
 		return fmt.Errorf("imseek.min_score must be in [0, 1]")

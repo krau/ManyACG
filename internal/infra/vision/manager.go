@@ -13,6 +13,7 @@ import (
 
 	ort "github.com/getcharzp/onnxruntime_purego"
 	"github.com/krau/ManyACG/internal/infra/config/runtimecfg"
+	"github.com/krau/ManyACG/internal/infra/ortengine"
 )
 
 type manager struct {
@@ -23,12 +24,13 @@ type manager struct {
 	sessionConfig   detectorSessionConfig
 	idleUnload      time.Duration
 
-	mu        sync.Mutex
-	closed    bool
-	inFlight  int
-	engine    *ort.Engine
-	detector  *yoloDetector
-	idleTimer *time.Timer
+	mu            sync.Mutex
+	closed        bool
+	inFlight      int
+	engine        *ort.Engine
+	releaseEngine func()
+	detector      *yoloDetector
+	idleTimer     *time.Timer
 }
 
 type detectorSessionConfig struct {
@@ -150,16 +152,17 @@ func (m *manager) Warmup(ctx context.Context) error {
 }
 
 func (m *manager) loadLocked() error {
-	engine, err := ort.NewEngine(m.runtimePath)
+	engine, releaseEngine, err := ortengine.Acquire(m.runtimePath)
 	if err != nil {
-		return fmt.Errorf("initialize ONNX Runtime from %s: %w", m.runtimePath, err)
+		return err
 	}
 	detector, err := newYOLODetector(engine, m.spec, m.modelPath, m.sessionConfig)
 	if err != nil {
-		engine.Close()
+		releaseEngine()
 		return err
 	}
 	m.engine = engine
+	m.releaseEngine = releaseEngine
 	m.detector = detector
 	return nil
 }
@@ -204,15 +207,16 @@ func (m *manager) unloadIfIdle() {
 		return
 	}
 	detector := m.detector
-	engine := m.engine
+	releaseEngine := m.releaseEngine
 	m.detector = nil
 	m.engine = nil
+	m.releaseEngine = nil
 	m.idleTimer = nil
 	m.mu.Unlock()
 
 	detector.Close()
-	if engine != nil {
-		engine.Close()
+	if releaseEngine != nil {
+		releaseEngine()
 	}
 	trimProcessMemory()
 }
@@ -272,18 +276,19 @@ func (m *manager) Close() error {
 		m.idleTimer = nil
 	}
 	detector := m.detector
-	engine := m.engine
+	releaseEngine := m.releaseEngine
 	m.detector = nil
 	m.engine = nil
+	m.releaseEngine = nil
 	m.mu.Unlock()
 
 	if detector != nil {
 		detector.Close()
 	}
-	if engine != nil {
-		engine.Close()
+	if releaseEngine != nil {
+		releaseEngine()
 	}
-	if detector != nil || engine != nil {
+	if detector != nil || releaseEngine != nil {
 		trimProcessMemory()
 	}
 	return nil

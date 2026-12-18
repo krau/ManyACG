@@ -88,11 +88,15 @@ func DefaultConfig() Config {
 
 func Disabled() Engine { return &noopEngine{} }
 
+const defaultMaxDecodePixels = uint64(50_000_000)
+
 type engine struct {
-	cfg       Config
-	embedder  Embedder
-	store     Store
-	closeOnce sync.Once
+	cfg        Config
+	embedder   Embedder
+	store      Store
+	closeOnce  sync.Once
+	dimMu      sync.Mutex
+	ensuredDim int
 }
 
 // Init creates a production imseek engine backed by an ONNX embedder and PostgreSQL pgvector.
@@ -147,10 +151,42 @@ func NewWithDeps(embedder Embedder, store Store, cfg Config) Engine {
 		cfg.SearchMode = SearchModeBQ
 	}
 	return &engine{
-		cfg:      cfg,
-		embedder: embedder,
-		store:    store,
+		cfg:        cfg,
+		embedder:   embedder,
+		store:      store,
+		ensuredDim: embedder.Dim(),
 	}
+}
+
+func (e *engine) ensureDimIndexed(ctx context.Context, dim int) error {
+	if dim <= 0 {
+		return nil
+	}
+	e.dimMu.Lock()
+	defer e.dimMu.Unlock()
+	if e.ensuredDim == dim {
+		return nil
+	}
+	if err := e.store.EnsureSchema(ctx, dim); err != nil {
+		return err
+	}
+	e.ensuredDim = dim
+	return nil
+}
+
+func decodeImageChecked(imageBytes []byte) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(imageBytes))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, fmt.Errorf("invalid image dimensions %dx%d", cfg.Width, cfg.Height)
+	}
+	if uint64(cfg.Width)*uint64(cfg.Height) > defaultMaxDecodePixels {
+		return nil, fmt.Errorf("image resolution %dx%d exceeds limit of %d pixels", cfg.Width, cfg.Height, defaultMaxDecodePixels)
+	}
+	img, _, err := image.Decode(bytes.NewReader(imageBytes))
+	return img, err
 }
 
 func (e *engine) Enabled() bool        { return true }
@@ -163,13 +199,16 @@ func (e *engine) IndexPicture(ctx context.Context, pictureID, artworkID ouid.OUI
 	if len(imageBytes) == 0 {
 		return errors.New("imseek: empty image bytes")
 	}
-	img, _, err := image.Decode(bytes.NewReader(imageBytes))
+	img, err := decodeImageChecked(imageBytes)
 	if err != nil {
 		return fmt.Errorf("imseek decode: %w", err)
 	}
 	vec, err := e.embedder.Embed(ctx, img)
 	if err != nil {
 		return fmt.Errorf("imseek embed: %w", err)
+	}
+	if err := e.ensureDimIndexed(ctx, len(vec)); err != nil {
+		return fmt.Errorf("imseek ensure index: %w", err)
 	}
 	if err := e.store.Upsert(ctx, pictureID, artworkID, e.embedder.ModelVersion(), vec); err != nil {
 		return fmt.Errorf("imseek store upsert: %w", err)
@@ -188,13 +227,16 @@ func (e *engine) Search(ctx context.Context, imageBytes []byte, opts SearchOpts)
 	if len(imageBytes) == 0 {
 		return nil, nil
 	}
-	img, _, err := image.Decode(bytes.NewReader(imageBytes))
+	img, err := decodeImageChecked(imageBytes)
 	if err != nil {
 		return nil, fmt.Errorf("imseek decode: %w", err)
 	}
 	vec, err := e.embedder.Embed(ctx, img)
 	if err != nil {
 		return nil, fmt.Errorf("imseek embed: %w", err)
+	}
+	if err := e.ensureDimIndexed(ctx, len(vec)); err != nil {
+		return nil, fmt.Errorf("imseek ensure index: %w", err)
 	}
 	sopts := StoreSearchOpts{
 		Count:            e.cfg.Count,
@@ -232,7 +274,7 @@ func (e *engine) Status(ctx context.Context) (Status, error) {
 }
 
 func (e *engine) ListMissingPictures(ctx context.Context, after ouid.OUID, limit int) ([]ouid.OUID, ouid.OUID, error) {
-	return e.store.ListMissingPictures(ctx, e.embedder.ModelVersion(), after, limit)
+	return e.store.ListMissingPictures(ctx, e.embedder.ModelVersion(), e.embedder.Dim(), after, limit)
 }
 
 func (e *engine) Close() error {

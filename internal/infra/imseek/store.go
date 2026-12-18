@@ -36,7 +36,7 @@ type Store interface {
 	Delete(ctx context.Context, pictureID ouid.OUID) error
 	Search(ctx context.Context, modelVersion string, vec []float32, opts StoreSearchOpts) ([]Hit, error)
 	Status(ctx context.Context, modelVersion string, dim int) (StoreStatus, error)
-	ListMissingPictures(ctx context.Context, modelVersion string, after ouid.OUID, limit int) ([]ouid.OUID, ouid.OUID, error)
+	ListMissingPictures(ctx context.Context, modelVersion string, dim int, after ouid.OUID, limit int) ([]ouid.OUID, ouid.OUID, error)
 }
 
 // MemoryStore is an in-memory Store implementation for unit tests and local evaluation.
@@ -157,6 +157,6 @@ func (s *MemoryStore) Status(_ context.Context, modelVersion string, dim int) (S
 	}, nil
 }
 
-func (s *MemoryStore) ListMissingPictures(context.Context, string, ouid.OUID, int) ([]ouid.OUID, ouid.OUID, error) {
+func (s *MemoryStore) ListMissingPictures(context.Context, string, int, ouid.OUID, int) ([]ouid.OUID, ouid.OUID, error) {
 	return nil, ouid.OUID{}, nil
 }

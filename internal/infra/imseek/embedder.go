@@ -89,8 +89,11 @@ func ResolveModelSpec(in ModelSpec) (ModelSpec, error) {
 		spec.Std = imageNetStd
 	}
 	for i := range 3 {
-		if spec.Std[i] == 0 {
-			return ModelSpec{}, fmt.Errorf("imseek: std[%d] must be non-zero", i)
+		if math.IsNaN(float64(spec.Mean[i])) || math.IsInf(float64(spec.Mean[i]), 0) {
+			return ModelSpec{}, fmt.Errorf("imseek: mean[%d] must be finite", i)
+		}
+		if math.IsNaN(float64(spec.Std[i])) || math.IsInf(float64(spec.Std[i]), 0) || spec.Std[i] <= 0 {
+			return ModelSpec{}, fmt.Errorf("imseek: std[%d] must be finite and positive", i)
 		}
 	}
 	return spec, nil
@@ -99,7 +102,9 @@ func ResolveModelSpec(in ModelSpec) (ModelSpec, error) {
 // fillResizedNCHW resizes img to size×size (bilinear) into canvas and writes normalized NCHW float32s to dst.
 func fillResizedNCHW(img image.Image, size int, mean, std [3]float32, canvas *image.RGBA, dst []float32) {
 	dstRect := image.Rect(0, 0, size, size)
-	draw.BiLinear.Scale(canvas, dstRect, img, img.Bounds(), draw.Over, nil)
+	// Use draw.Src to overwrite all destination pixels and avoid leaking previous
+	// images through transparent regions on reused canvases.
+	draw.BiLinear.Scale(canvas, dstRect, img, img.Bounds(), draw.Src, nil)
 
 	plane := size * size
 	invStdR := 1.0 / std[0]

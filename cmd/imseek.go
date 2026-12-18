@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/krau/ManyACG/internal/infra"
@@ -129,6 +131,9 @@ func openImseekRuntime(ctx context.Context) (*imseekRuntime, error) {
 }
 
 func runImseekBackfill(ctx context.Context) error {
+	ctx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
 	rt, err := openImseekRuntime(ctx)
 	if err != nil {
 		return err

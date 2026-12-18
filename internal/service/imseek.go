@@ -39,7 +39,7 @@ func (s *Service) SearchPicturesByImage(ctx context.Context, imageBytes []byte, 
 	}
 	byID := map[string]*acc{}
 
-	// feature search first (fast IVF); results guide whether phash scan is needed.
+	// visual embedding search first (pgvector HNSW); results guide whether phash scan is needed.
 	if s.imseek != nil && s.imseek.Enabled() {
 		hits, err := s.imseek.Search(ctx, imageBytes, imseek.SearchOpts{Count: limit})
 		if err != nil {

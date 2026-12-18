@@ -21,7 +21,6 @@ require (
 	github.com/gofiber/fiber/v3 v3.7.0
 	github.com/gorilla/feeds v1.2.0
 	github.com/imroc/req/v3 v3.61.0
-	github.com/klauspost/compress v1.20.5
 	github.com/krau/ffmpeg-go v0.6.0
 	github.com/krau/go-thumbhash v0.0.0-20250822034729-2df7c655859d
 	github.com/meilisearch/meilisearch-go v0.37.0
@@ -38,7 +37,6 @@ require (
 	github.com/unvgo/ouid v1.0.0
 	github.com/vmihailenco/msgpack/v5 v5.4.1
 	github.com/yapingcat/gomedia v0.0.0-20240906162731-17feea57090c
-	github.com/zeebo/blake3 v0.3.0
 	go.etcd.io/bbolt v1.5.1
 	go.uber.org/zap v1.28.0
 	golang.org/x/crypto v0.61.0
@@ -92,6 +90,7 @@ require (
 	github.com/jackc/puddle/v2 v2.2.4 // indirect
 	github.com/jinzhu/inflection v1.0.0 // indirect
 	github.com/jinzhu/now v1.1.5 // indirect
+	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/leodido/go-urn v1.5.0 // indirect
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
@@ -130,7 +129,6 @@ require (
 	github.com/valyala/fastjson v1.6.10 // indirect
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 	github.com/xo/terminfo v1.3.1 // indirect
-	github.com/zeebo/assert v1.3.1 // indirect
 	go.opentelemetry.io/otel v1.48.0 // indirect
 	go.opentelemetry.io/otel/trace v1.48.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
