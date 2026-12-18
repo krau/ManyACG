@@ -35,6 +35,10 @@ func Default() *DB {
 	return defaultDB
 }
 
+func (d *DB) Gorm() *gorm.DB {
+	return d.db
+}
+
 func (d *DB) Close() error {
 	sqlDB, err := d.db.DB()
 	if err != nil {

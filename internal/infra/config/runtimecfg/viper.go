@@ -174,6 +174,9 @@ func (c Config) Validate() error {
 	if err := c.Vision.Validate(); err != nil {
 		return err
 	}
+	if err := c.Imseek.Validate(); err != nil {
+		return err
+	}
 	if err := c.Internal.Gateway.Validate(); err != nil {
 		return err
 	}
@@ -265,19 +268,24 @@ func loadConfig() Config {
 		"kvdb.ttl_sweep_period": 60, // in seconds
 		"kvdb.redis.prefix":     "manyacg:",
 
-		"imseek.enable":             false,
-		"imseek.data_dir":           "./data/imseek",
-		"imseek.distance":           64,
-		"imseek.count":              10,
-		"imseek.k":                  3,
-		"imseek.nprobe":             3,
-		"imseek.nfeatures":          500,
-		"imseek.max_height":         1080,
-		"imseek.max_width":          768,
-		"imseek.auto_build":         true,
-		"imseek.build_debounce_sec": 2,
-		"imseek.min_matches":        8,
-		"imseek.min_score":          float32(25),
+		"imseek.enable":              false,
+		"imseek.preset":              "sscd",
+		"imseek.model_path":          DefaultImseekModelPath,
+		"imseek.model_version":       "",
+		"imseek.sha256":              "",
+		"imseek.runtime_path":        "",
+		"imseek.execution_provider":  "cpu",
+		"imseek.device_id":           0,
+		"imseek.intra_op_threads":    2,
+		"imseek.cpu_mem_arena":       false,
+		"imseek.idle_unload_seconds": 600,
+		"imseek.input_size":          0,
+		"imseek.dim":                 0,
+		"imseek.pooling":             "",
+		"imseek.count":               10,
+		"imseek.min_score":           float32(0.55),
+		"imseek.coarse_candidates":   64,
+		"imseek.search_mode":         "bq",
 
 		"vision.enable":                false,
 		"vision.engine":                VisionEngineManyACG,

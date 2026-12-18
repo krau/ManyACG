@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"github.com/duke-git/lancet/v2/retry"
 	"github.com/krau/ManyACG/internal/model/dto"
@@ -56,10 +55,6 @@ func indexArtworkPictures(ctx context.Context, serv *service.Service, payload *d
 			return err
 		}
 		if err := serv.IndexPictureForImseek(ctx, pic); err != nil {
-			if strings.Contains(err.Error(), "too few keypoints") {
-				log.Debug("imseek skip low-feature picture", "picture_id", p.ID, "err", err)
-				continue
-			}
 			log.Error("imseek index picture failed", "picture_id", p.ID, "err", err)
 			return err
 		}

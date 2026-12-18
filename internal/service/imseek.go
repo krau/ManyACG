@@ -180,13 +180,6 @@ func (s *Service) DeletePictureFromImseek(ctx context.Context, id ouid.OUID) err
 	return s.imseek.DeletePicture(ctx, id)
 }
 
-func (s *Service) RebuildImseek(ctx context.Context) error {
-	if s.imseek == nil || !s.imseek.Enabled() {
-		return oops.New("imseek is not enabled")
-	}
-	return s.imseek.Rebuild(ctx)
-}
-
 func (s *Service) loadPictureBytesForImseek(ctx context.Context, pic *entity.Picture) ([]byte, error) {
 	info := pic.StorageInfo.Data()
 	var detail *shared.StorageDetail

@@ -12,62 +12,35 @@ import (
 	"github.com/krau/ManyACG/internal/infra/imseek"
 	"github.com/krau/ManyACG/internal/infra/storage"
 	"github.com/krau/ManyACG/internal/infra/tagging"
-	"github.com/krau/ManyACG/internal/model/query"
 	"github.com/krau/ManyACG/internal/repo"
 	"github.com/krau/ManyACG/internal/service"
 	"github.com/krau/ManyACG/pkg/log"
 	"github.com/spf13/cobra"
+	"github.com/unvgo/ouid"
 )
 
 var imseekCmd = &cobra.Command{
 	Use:         "imseek",
-	Short:       "Manage local feature image index",
+	Short:       "Manage PostgreSQL pgvector visual image search index",
 	Annotations: map[string]string{mainCommandAnnotation: "true"},
 }
 
 var (
-	imseekAddLimit   int
-	imseekAddOffset  int
-	imseekTrainNList int
-	imseekTrainSamp  int
-	imseekTrainForce bool
+	imseekBackfillLimit int
+	imseekBackfillBatch int
 )
 
-var imseekAddCmd = &cobra.Command{
-	Use:   "add",
-	Short: "Extract features for pictures in the database",
+var imseekBackfillCmd = &cobra.Command{
+	Use:   "backfill",
+	Short: "Extract and upsert embeddings for pictures missing the active model version",
 	Run: func(cmd *cobra.Command, args []string) {
-		exitOnErr(runImseekAdd(cmd.Context()))
-	},
-}
-
-var imseekTrainCmd = &cobra.Command{
-	Use:   "train",
-	Short: "Train the IVF quantizer",
-	Run: func(cmd *cobra.Command, args []string) {
-		exitOnErr(runImseekTrain(cmd.Context()))
-	},
-}
-
-var imseekBuildCmd = &cobra.Command{
-	Use:   "build",
-	Short: "Build the IVF inverted index",
-	Run: func(cmd *cobra.Command, args []string) {
-		exitOnErr(runImseekBuild(cmd.Context()))
-	},
-}
-
-var imseekRebuildCmd = &cobra.Command{
-	Use:   "rebuild",
-	Short: "Re-index all pictures, then train and build",
-	Run: func(cmd *cobra.Command, args []string) {
-		exitOnErr(runImseekRebuild(cmd.Context()))
+		exitOnErr(runImseekBackfill(cmd.Context()))
 	},
 }
 
 var imseekStatusCmd = &cobra.Command{
 	Use:   "status",
-	Short: "Show feature index status",
+	Short: "Show visual search embedding coverage and active model status",
 	Run: func(cmd *cobra.Command, args []string) {
 		exitOnErr(runImseekStatus(cmd.Context()))
 	},
@@ -75,20 +48,10 @@ var imseekStatusCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(imseekCmd)
-	imseekCmd.AddCommand(
-		imseekAddCmd,
-		imseekTrainCmd,
-		imseekBuildCmd,
-		imseekRebuildCmd,
-		imseekStatusCmd,
-	)
+	imseekCmd.AddCommand(imseekBackfillCmd, imseekStatusCmd)
 
-	imseekAddCmd.Flags().IntVarP(&imseekAddLimit, "limit", "n", 0, "Max pictures to process (0=all)")
-	imseekAddCmd.Flags().IntVar(&imseekAddOffset, "offset", 0, "Artwork pagination offset")
-
-	imseekTrainCmd.Flags().IntVarP(&imseekTrainNList, "nlist", "l", 0, "Number of clusters (0=auto)")
-	imseekTrainCmd.Flags().IntVarP(&imseekTrainSamp, "samples", "s", 0, "Training samples (0=auto)")
-	imseekTrainCmd.Flags().BoolVarP(&imseekTrainForce, "force", "f", false, "Retrain even if quantizer exists")
+	imseekBackfillCmd.Flags().IntVarP(&imseekBackfillLimit, "limit", "n", 0, "Max pictures to process (0=all missing)")
+	imseekBackfillCmd.Flags().IntVar(&imseekBackfillBatch, "batch", 200, "Cursor batch size")
 }
 
 func exitOnErr(err error) {
@@ -105,7 +68,7 @@ type imseekRuntime struct {
 	stop func() error
 }
 
-func openImseekRuntime(ctx context.Context, autoBuild bool) (*imseekRuntime, error) {
+func openImseekRuntime(ctx context.Context) (*imseekRuntime, error) {
 	cfg := runtimecfg.Get()
 	if !cfg.Imseek.Enable {
 		return nil, fmt.Errorf("imseek is disabled: set [imseek] enable = true in config.toml")
@@ -117,20 +80,26 @@ func openImseekRuntime(ctx context.Context, autoBuild bool) (*imseekRuntime, err
 		return nil, err
 	}
 
-	eng, err := imseek.Init(ctx, imseek.Config{
-		Enable:           true,
-		DataDir:          cfg.Imseek.DataDir,
-		Distance:         cfg.Imseek.Distance,
-		Count:            cfg.Imseek.Count,
-		K:                cfg.Imseek.K,
-		NProbe:           cfg.Imseek.NProbe,
-		NFeatures:        cfg.Imseek.NFeatures,
-		MaxHeight:        cfg.Imseek.MaxHeight,
-		MaxWidth:         cfg.Imseek.MaxWidth,
-		AutoBuild:        autoBuild,
-		BuildDebounceSec: cfg.Imseek.BuildDebounceSec,
-		MinMatches:       cfg.Imseek.MinMatches,
-		MinScore:         cfg.Imseek.MinScore,
+	imCfg := cfg.Imseek
+	eng, err := imseek.Init(ctx, database.Default().Gorm(), imseek.Config{
+		Enable:            true,
+		Preset:            imCfg.Preset,
+		ModelPath:         imCfg.ModelPath,
+		ModelVersion:      imCfg.ModelVersion,
+		SHA256:            imCfg.SHA256,
+		RuntimePath:       imCfg.RuntimePath,
+		ExecutionProvider: imCfg.ExecutionProvider,
+		DeviceID:          imCfg.DeviceID,
+		IntraOpThreads:    imCfg.IntraOpThreads,
+		CPUMemArena:       imCfg.CPUMemArena,
+		IdleUnloadSeconds: imCfg.IdleUnloadSeconds,
+		InputSize:         imCfg.InputSize,
+		Dim:               imCfg.Dim,
+		Pooling:           imCfg.Pooling,
+		Count:             imCfg.Count,
+		MinScore:          imCfg.MinScore,
+		CoarseCandidates:  imCfg.CoarseCandidates,
+		SearchMode:        imCfg.SearchMode,
 	})
 	if err != nil {
 		_ = resources.Close()
@@ -159,109 +128,72 @@ func openImseekRuntime(ctx context.Context, autoBuild bool) (*imseekRuntime, err
 	}, nil
 }
 
-// indexAllPictures walks artworks and indexes each picture (ORB → imseek.db).
-func indexAllPictures(ctx context.Context, serv *service.Service, limit, offset int) (indexed, failed int, err error) {
-	const page = 50
+func runImseekBackfill(ctx context.Context) error {
+	rt, err := openImseekRuntime(ctx)
+	if err != nil {
+		return err
+	}
+	defer rt.stop()
+
 	t0 := time.Now()
-	artworkOffset := offset
+	var after ouid.OUID
+	var indexed, failed int
+	batch := imseekBackfillBatch
+	if batch <= 0 {
+		batch = 200
+	}
+
 	for {
-		aws, err := serv.QueryArtworks(ctx, query.ArtworksDB{
-			Limit: page, Offset: artworkOffset,
-		})
-		if err != nil {
-			return indexed, failed, err
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if len(aws) == 0 {
+		ids, nextAfter, err := rt.eng.ListMissingPictures(ctx, after, batch)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
 			break
 		}
-		for _, aw := range aws {
-			for _, pic := range aw.Pictures {
-				if limit > 0 && indexed+failed >= limit {
-					log.Info("imseek add reached limit", "limit", limit, "indexed", indexed, "failed", failed)
-					return indexed, failed, nil
-				}
-				if err := serv.IndexPictureForImseek(ctx, pic); err != nil {
-					log.Warn("index picture failed", "id", pic.ID, "err", err)
-					failed++
-					continue
-				}
-				indexed++
-				if indexed%100 == 0 {
-					log.Info("imseek add progress", "indexed", indexed, "failed", failed, "dur", time.Since(t0))
-				}
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if imseekBackfillLimit > 0 && indexed+failed >= imseekBackfillLimit {
+				log.Info("imseek backfill reached limit", "limit", imseekBackfillLimit, "indexed", indexed, "failed", failed, "dur", time.Since(t0))
+				return nil
+			}
+			pic, err := rt.serv.GetPictureByID(ctx, id)
+			if err != nil {
+				log.Warn("imseek backfill load picture failed", "id", id, "err", err)
+				failed++
+				continue
+			}
+			if err := rt.serv.IndexPictureForImseek(ctx, pic); err != nil {
+				log.Warn("imseek backfill index picture failed", "id", id, "err", err)
+				failed++
+				continue
+			}
+			indexed++
+			if indexed%100 == 0 {
+				log.Info("imseek backfill progress", "indexed", indexed, "failed", failed, "dur", time.Since(t0))
 			}
 		}
-		artworkOffset += len(aws)
-		if len(aws) < page {
+		after = nextAfter
+		if len(ids) < batch {
 			break
 		}
 	}
-	return indexed, failed, nil
-}
 
-func runImseekAdd(ctx context.Context) error {
-	rt, err := openImseekRuntime(ctx, false)
-	if err != nil {
-		return err
+	log.Info("imseek backfill complete", "indexed", indexed, "failed", failed, "dur", time.Since(t0))
+	st, err := rt.eng.Status(ctx)
+	if err == nil {
+		log.Info("imseek status", "model_version", st.ModelVersion, "dim", st.Dim, "indexed", st.Indexed, "missing", st.Missing, "total", st.TotalPictures)
 	}
-	defer rt.stop()
-
-	t0 := time.Now()
-	indexed, failed, err := indexAllPictures(ctx, rt.serv, imseekAddLimit, imseekAddOffset)
-	if err != nil {
-		return err
-	}
-	log.Info("imseek add complete", "indexed", indexed, "failed", failed, "dur", time.Since(t0))
-	st, _ := rt.eng.Status(ctx)
-	log.Info("imseek status", "images", st.Images, "vectors", st.Vectors, "unindexed", st.Unindexed, "trained", st.Trained)
-	return nil
-}
-
-func runImseekTrain(ctx context.Context) error {
-	rt, err := openImseekRuntime(ctx, false)
-	if err != nil {
-		return err
-	}
-	defer rt.stop()
-
-	return rt.eng.Train(ctx, imseek.TrainOpts{
-		NList:   imseekTrainNList,
-		Samples: imseekTrainSamp,
-		Force:   imseekTrainForce,
-	})
-}
-
-func runImseekBuild(ctx context.Context) error {
-	rt, err := openImseekRuntime(ctx, false)
-	if err != nil {
-		return err
-	}
-	defer rt.stop()
-	return rt.eng.Build(ctx)
-}
-
-func runImseekRebuild(ctx context.Context) error {
-	rt, err := openImseekRuntime(ctx, false)
-	if err != nil {
-		return err
-	}
-	defer rt.stop()
-
-	t0 := time.Now()
-	indexed, failed, err := indexAllPictures(ctx, rt.serv, 0, 0)
-	if err != nil {
-		return err
-	}
-	log.Info("indexing done, train+build…", "indexed", indexed, "failed", failed, "dur", time.Since(t0))
-	if err := rt.eng.Rebuild(ctx); err != nil {
-		return fmt.Errorf("rebuild: %w", err)
-	}
-	log.Info("imseek rebuild complete", "total_dur", time.Since(t0))
 	return nil
 }
 
 func runImseekStatus(ctx context.Context) error {
-	rt, err := openImseekRuntime(ctx, false)
+	rt, err := openImseekRuntime(ctx)
 	if err != nil {
 		return err
 	}
@@ -271,11 +203,10 @@ func runImseekStatus(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("data_dir:    %s\n", st.DataDir)
-	fmt.Printf("images:      %d\n", st.Images)
-	fmt.Printf("vectors:     %d\n", st.Vectors)
-	fmt.Printf("unindexed:   %d\n", st.Unindexed)
-	fmt.Printf("trained:     %v\n", st.Trained)
-	fmt.Printf("searcher:    %v\n", st.SearcherOK)
+	fmt.Printf("model_version: %s\n", st.ModelVersion)
+	fmt.Printf("dim:           %d\n", st.Dim)
+	fmt.Printf("indexed:       %d\n", st.Indexed)
+	fmt.Printf("missing:       %d\n", st.Missing)
+	fmt.Printf("total:         %d\n", st.TotalPictures)
 	return nil
 }

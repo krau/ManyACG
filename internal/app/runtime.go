@@ -102,31 +102,36 @@ func NewRuntime(ctx context.Context, cfg runtimecfg.Config) (*Runtime, error) {
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("initialize search: %w", err), closer())
 	}
-	// local feature-point search(Optional)
+	// local visual embedding search (Optional, backed by PostgreSQL pgvector)
 	imCfg := cfg.Imseek
 	var eng imseek.Engine
 	if mainNode && imCfg.Enable {
-		eng, err = imseek.Init(ctx, imseek.Config{
-			Enable:           imCfg.Enable,
-			DataDir:          imCfg.DataDir,
-			Distance:         imCfg.Distance,
-			Count:            imCfg.Count,
-			K:                imCfg.K,
-			NProbe:           imCfg.NProbe,
-			NFeatures:        imCfg.NFeatures,
-			MaxHeight:        imCfg.MaxHeight,
-			MaxWidth:         imCfg.MaxWidth,
-			AutoBuild:        imCfg.AutoBuild,
-			BuildDebounceSec: imCfg.BuildDebounceSec,
-			MinMatches:       imCfg.MinMatches,
-			MinScore:         imCfg.MinScore,
+		eng, err = imseek.Init(ctx, database.Default().Gorm(), imseek.Config{
+			Enable:            imCfg.Enable,
+			Preset:            imCfg.Preset,
+			ModelPath:         imCfg.ModelPath,
+			ModelVersion:      imCfg.ModelVersion,
+			SHA256:            imCfg.SHA256,
+			RuntimePath:       imCfg.RuntimePath,
+			ExecutionProvider: imCfg.ExecutionProvider,
+			DeviceID:          imCfg.DeviceID,
+			IntraOpThreads:    imCfg.IntraOpThreads,
+			CPUMemArena:       imCfg.CPUMemArena,
+			IdleUnloadSeconds: imCfg.IdleUnloadSeconds,
+			InputSize:         imCfg.InputSize,
+			Dim:               imCfg.Dim,
+			Pooling:           imCfg.Pooling,
+			Count:             imCfg.Count,
+			MinScore:          imCfg.MinScore,
+			CoarseCandidates:  imCfg.CoarseCandidates,
+			SearchMode:        imCfg.SearchMode,
 		})
 		if err != nil {
 			log.Error("imseek init failed, continuing without feature search", "err", err)
-			eng, _ = imseek.Init(ctx, imseek.DefaultConfig())
+			eng = imseek.Disabled()
 		}
 		if eng != nil && eng.Enabled() {
-			log.Info("imseek feature search enabled", "data_dir", imCfg.DataDir)
+			log.Info("imseek visual search enabled", "model_version", eng.ModelVersion(), "model_path", imCfg.ModelPath)
 			oldCloser := closer
 			closer = func() error {
 				return errors.Join(eng.Close(), oldCloser())
