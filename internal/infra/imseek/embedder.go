@@ -21,8 +21,6 @@ type Embedder interface {
 
 const (
 	PresetSSCD   = "sscd"
-	PresetDINOv2 = "dinov2"
-	PresetDINOv3 = "dinov3"
 	PresetCustom = "custom"
 
 	PoolingDirect = "direct" // output shape [1, D]
@@ -68,13 +66,6 @@ func ResolveModelSpec(in ModelSpec) (ModelSpec, error) {
 		if spec.Pooling == "" {
 			spec.Pooling = PoolingDirect
 		}
-	case PresetDINOv2, PresetDINOv3:
-		if spec.InputSize <= 0 {
-			spec.InputSize = 224
-		}
-		if spec.Pooling == "" {
-			spec.Pooling = PoolingCLS
-		}
 	case PresetCustom:
 		if spec.InputSize <= 0 {
 			return ModelSpec{}, fmt.Errorf("imseek: input_size is required for custom preset")
@@ -83,7 +74,7 @@ func ResolveModelSpec(in ModelSpec) (ModelSpec, error) {
 			spec.Pooling = PoolingDirect
 		}
 	default:
-		return ModelSpec{}, fmt.Errorf("imseek: unsupported preset %q (want sscd, dinov2, dinov3, or custom)", spec.Preset)
+		return ModelSpec{}, fmt.Errorf("imseek: unsupported preset %q (want sscd or custom)", spec.Preset)
 	}
 
 	spec.Pooling = strings.ToLower(strings.TrimSpace(spec.Pooling))

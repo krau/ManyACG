@@ -71,12 +71,12 @@ func TestResolveModelSpec(t *testing.T) {
 		t.Fatalf("unexpected sscd spec: %+v", s)
 	}
 
-	d, err := ResolveModelSpec(ModelSpec{Preset: PresetDINOv3})
+	c, err := ResolveModelSpec(ModelSpec{Preset: PresetCustom, InputSize: 224, Dim: 384, Pooling: PoolingCLS})
 	if err != nil {
-		t.Fatalf("dinov3 preset: %v", err)
+		t.Fatalf("custom preset: %v", err)
 	}
-	if d.InputSize != 224 || d.Pooling != PoolingCLS {
-		t.Fatalf("unexpected dinov3 spec: %+v", d)
+	if c.InputSize != 224 || c.Dim != 384 || c.Pooling != PoolingCLS {
+		t.Fatalf("unexpected custom spec: %+v", c)
 	}
 
 	if _, err := ResolveModelSpec(ModelSpec{Preset: PresetCustom}); err == nil {

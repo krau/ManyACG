@@ -36,9 +36,9 @@ func (c ImseekConfig) Validate() error {
 		return nil
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Preset)) {
-	case "", "sscd", "dinov2", "dinov3", "custom":
+	case "", "sscd", "custom":
 	default:
-		return fmt.Errorf("imseek.preset must be one of sscd, dinov2, dinov3, custom")
+		return fmt.Errorf("imseek.preset must be sscd or custom")
 	}
 	if strings.TrimSpace(c.ModelPath) == "" {
 		return fmt.Errorf("imseek.model_path is required when imseek.enable is true")

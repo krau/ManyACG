@@ -81,7 +81,7 @@ func DefaultConfig() Config {
 		IdleUnloadSeconds: 600,
 		Count:             10,
 		MinScore:          0.55,
-		CoarseCandidates:  64,
+		CoarseCandidates:  128,
 		SearchMode:        SearchModeBQ,
 	}
 }
@@ -141,7 +141,7 @@ func NewWithDeps(embedder Embedder, store Store, cfg Config) Engine {
 		cfg.MinScore = 0.55
 	}
 	if cfg.CoarseCandidates <= 0 {
-		cfg.CoarseCandidates = 64
+		cfg.CoarseCandidates = 128
 	}
 	if cfg.SearchMode == "" {
 		cfg.SearchMode = SearchModeBQ

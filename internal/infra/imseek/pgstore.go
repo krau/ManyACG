@@ -121,7 +121,7 @@ func (s *PGStore) Search(ctx context.Context, modelVersion string, vec []float32
 	}
 	coarse := opts.CoarseCandidates
 	if coarse < count*5 {
-		coarse = max(64, count*8)
+		coarse = max(128, count*8)
 	}
 	vecLit := formatVectorLiteral(vec)
 

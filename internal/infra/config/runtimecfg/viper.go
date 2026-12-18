@@ -284,7 +284,7 @@ func loadConfig() Config {
 		"imseek.pooling":             "",
 		"imseek.count":               10,
 		"imseek.min_score":           float32(0.55),
-		"imseek.coarse_candidates":   64,
+		"imseek.coarse_candidates":   128,
 		"imseek.search_mode":         "bq",
 
 		"vision.enable":                false,
