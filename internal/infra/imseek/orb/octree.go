@@ -41,24 +41,26 @@ func (n *extractorNode) divide() (n1, n2, n3, n4 extractorNode) {
 }
 
 func distributeOctTree(keys []keyPoint, minX, maxX, minY, maxY, n int) []keyPoint {
-	if len(keys) == 0 {
+	if len(keys) == 0 || n <= 0 || maxX <= minX || maxY <= minY {
 		return nil
 	}
 	nIni := max(int(math.Round(float64(maxX-minX)/float64(maxY-minY))), 1)
 	hX := float64(maxX-minX) / float64(nIni)
 
-	var nodes []extractorNode
-	nodes = make([]extractorNode, 0, nIni)
+	nodes := make([]extractorNode, 0, nIni)
 	for i := range nIni {
 		var ni extractorNode
-		ni.ulX = int(hX * float64(i))
-		ni.urX = int(hX * float64(i+1))
-		ni.ulY = 0
-		ni.blY = maxY - minY
+		ni.ulX = minX + int(hX*float64(i))
+		ni.urX = minX + int(hX*float64(i+1))
+		if i == nIni-1 {
+			ni.urX = maxX
+		}
+		ni.ulY = minY
+		ni.blY = maxY
 		nodes = append(nodes, ni)
 	}
 	for _, kp := range keys {
-		idx := max(int(kp.x/float32(hX)), 0)
+		idx := max(int((kp.x-float32(minX))/float32(hX)), 0)
 		if idx >= len(nodes) {
 			idx = len(nodes) - 1
 		}
@@ -73,14 +75,15 @@ func distributeOctTree(keys []keyPoint, minX, maxX, minY, maxY, n int) []keyPoin
 			nodes[i].noMore = true
 			filtered = append(filtered, nodes[i])
 		default:
+			if nodes[i].urX-nodes[i].ulX <= 1 && nodes[i].blY-nodes[i].ulY <= 1 {
+				nodes[i].noMore = true
+			}
 			filtered = append(filtered, nodes[i])
 		}
 	}
 	nodes = append([]extractorNode(nil), filtered...)
 
-	for {
-		prevSize := len(nodes)
-
+	for len(nodes) < n {
 		var expandableIdx []int
 		for i := range nodes {
 			if !nodes[i].noMore && len(nodes[i].keys) > 1 {
@@ -94,7 +97,7 @@ func distributeOctTree(keys []keyPoint, minX, maxX, minY, maxY, n int) []keyPoin
 			return len(nodes[expandableIdx[a]].keys) > len(nodes[expandableIdx[b]].keys)
 		})
 
-		expanded := make(map[int]bool)
+		expanded := make(map[int]bool, len(expandableIdx))
 		var children []extractorNode
 		for _, ni := range expandableIdx {
 			c1, c2, c3, c4 := nodes[ni].divide()
@@ -102,7 +105,7 @@ func distributeOctTree(keys []keyPoint, minX, maxX, minY, maxY, n int) []keyPoin
 				if len(c.keys) == 0 {
 					continue
 				}
-				if len(c.keys) == 1 {
+				if len(c.keys) == 1 || (c.urX-c.ulX <= 1 && c.blY-c.ulY <= 1) {
 					c.noMore = true
 				}
 				children = append(children, c)
@@ -122,10 +125,6 @@ func distributeOctTree(keys []keyPoint, minX, maxX, minY, maxY, n int) []keyPoin
 		}
 		rebuilt = append(rebuilt, children...)
 		nodes = rebuilt
-
-		if len(nodes) >= n || len(nodes) == prevSize {
-			break
-		}
 	}
 
 	out := make([]keyPoint, 0, len(nodes))

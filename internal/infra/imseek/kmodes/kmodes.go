@@ -97,8 +97,11 @@ func weightedSample(weights []float64, total float64, rng *rand.Rand) int {
 }
 
 func Cluster(data [][]byte, k, maxIter int, method InitMethod, rng *rand.Rand) State {
-	if len(data) == 0 || k == 0 {
+	if len(data) == 0 || k <= 0 {
 		return State{}
+	}
+	if k > len(data) {
+		k = len(data)
 	}
 	if rng == nil {
 		rng = rand.New(rand.NewSource(rand.Int63()))

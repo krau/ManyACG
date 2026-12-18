@@ -127,7 +127,7 @@ func (e *Extractor) buildPyramid(g0 *grayImage) []*grayImage {
 	return levels
 }
 
-func (e *Extractor) detectLevel(img *grayImage, wantN int, scoreBuf []int) []keyPoint {
+func (e *Extractor) detectLevel(img *grayImage, wantN int) []keyPoint {
 	const cell = 35
 	minB := edgeThreshold - 3
 	maxBX := img.w - edgeThreshold + 3
@@ -147,12 +147,13 @@ func (e *Extractor) detectLevel(img *grayImage, wantN int, scoreBuf []int) []key
 	}
 	wCell := int(math.Ceil(float64(width) / float64(nCols)))
 	hCell := int(math.Ceil(float64(height) / float64(nRows)))
+	scoreBuf := make([]int, (wCell+6)*(hCell+6))
 
 	toDistribute := make([]keyPoint, 0, nRows*nCols*4)
 	for i := 0; i < nRows; i++ {
 		iniY := minB + i*hCell
 		maxY := iniY + hCell + 6
-		if iniY >= maxBY-3 {
+		if iniY >= maxBY-6 {
 			continue
 		}
 		if maxY > maxBY {
@@ -236,8 +237,7 @@ func (e *Extractor) detectFromGray(g0 *grayImage) [][]byte {
 		if level < len(e.featuresPerLvl) {
 			want = e.featuresPerLvl[level]
 		}
-		scoreBuf := make([]int, img.w*img.h)
-		kps := e.detectLevel(img, want, scoreBuf)
+		kps := e.detectLevel(img, want)
 		if len(kps) == 0 {
 			continue
 		}
