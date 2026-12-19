@@ -58,6 +58,18 @@ func SendtoArtworkCallbackQuery(ctx *telegohandler.Context, query telego.Callbac
 		answerQuery("获取作品信息失败: "+err.Error(), true)
 		return nil
 	}
+	sendTarget := shared.ArtworkLike(cachedArtwork)
+	excluded, _ := utils.LoadExcludedPictures(ctx, store, dataID)
+	partial := false
+	if len(excluded) > 0 && len(cachedArtwork.Artwork.Data().Pictures) > 0 {
+		filtered, filterErr := utils.FilterCachedArtworkPictures(cachedArtwork.Artwork.Data(), excluded)
+		if filterErr != nil {
+			answerQuery(filterErr.Error(), true)
+			return nil
+		}
+		sendTarget = filtered
+		partial = len(filtered.Pictures) < len(cachedArtwork.Artwork.Data().Pictures)
+	}
 
 	ctx.Bot().EditMessageReplyMarkup(ctx,
 		telegoutil.EditMessageReplyMarkup(query.Message.GetChat().ChatID(),
@@ -70,7 +82,7 @@ func SendtoArtworkCallbackQuery(ctx *telegohandler.Context, query telego.Callbac
 	if err != nil {
 		return err
 	}
-	results, err := utils.SendArtworkMediaGroupWithCaption(ctx, ctx.Bot(), serv, meta, telegoutil.ID(chatId), cachedArtwork, utils.ChannelArtworkCaption(ctx, store, cachedArtwork))
+	results, err := utils.SendArtworkMediaGroupWithCaption(ctx, ctx.Bot(), serv, meta, telegoutil.ID(chatId), sendTarget, utils.ChannelArtworkCaption(ctx, store, sendTarget))
 	if err != nil {
 		ctx.Bot().SendMessage(ctx, telegoutil.Message(query.Message.GetChat().ChatID(),
 			fmt.Sprintf("发送作品到聊天 %d 失败: %s", chatId, err.Error()),
@@ -79,9 +91,11 @@ func SendtoArtworkCallbackQuery(ctx *telegohandler.Context, query telego.Callbac
 		}))
 		return err
 	}
-	data := cachedArtwork.Artwork.Data()
-	if err := utils.UpdateCachedArtworkFileID(ctx, results, serv, meta, data); err != nil {
-		return oops.Wrapf(err, "failed to update cached artwork after send media group")
+	if !partial {
+		data := cachedArtwork.Artwork.Data()
+		if err := utils.UpdateCachedArtworkFileID(ctx, results, serv, meta, data); err != nil {
+			return oops.Wrapf(err, "failed to update cached artwork after send media group")
+		}
 	}
 	ctx.Bot().EditMessageReplyMarkup(ctx,
 		telegoutil.EditMessageReplyMarkup(query.Message.GetChat().ChatID(),

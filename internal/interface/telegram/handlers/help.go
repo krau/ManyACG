@@ -42,6 +42,7 @@ Inline 查询(在任意聊天框中@本bot)支持同样的参数格式.
 /addadmin - 添加管理员
 /deladmin - 删除管理员
 /delete - 删除整个作品
+/post - 发布作品(支持选图/排除, 如 /post -last, /post -3-5, /post 1-3 r18)
 /r18 - 设置作品R18标记
 /title - 设置作品标题
 /tags - 更新作品标签(覆盖原有标签)

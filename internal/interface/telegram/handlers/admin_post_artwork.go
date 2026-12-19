@@ -66,17 +66,36 @@ func PostArtworkCallbackQuery(ctx *telegohandler.Context, query telego.CallbackQ
 		return nil
 	}
 
+	artwork := cachedArtwork.Artwork.Data()
+	totalPics := len(artwork.Pictures)
+	excluded, _ := utils.LoadExcludedPictures(ctx, store, dataID)
+	if totalPics > 0 && len(excluded) > 0 {
+		filtered, filterErr := utils.FilterCachedArtworkPictures(artwork, excluded)
+		if filterErr != nil {
+			ctx.Bot().AnswerCallbackQuery(ctx, &telego.AnswerCallbackQueryParams{
+				CallbackQueryID: query.ID,
+				Text:            filterErr.Error(),
+				ShowAlert:       true,
+			})
+			return nil
+		}
+		artwork = filtered
+	}
+
 	if err := serv.UpdateCachedArtworkStatusByURL(ctx, sourceURL, shared.ArtworkStatusPosting); err != nil {
 		log.Errorf("更新缓存作品状态失败: %s", err)
 		return oops.Wrapf(err, "failed to update cached artwork status")
 	}
-	log.Info("posting artwork", "url", sourceURL)
+	log.Info("posting artwork", "url", sourceURL, "selected_pics", len(artwork.Pictures), "total_pics", totalPics)
 
-	artwork := cachedArtwork.Artwork.Data()
+	captionPrefix := fmt.Sprintf("正在发布: %s", artwork.SourceURL)
+	if totalPics > 0 && len(artwork.Pictures) < totalPics {
+		captionPrefix = fmt.Sprintf("正在发布 (%d/%d): %s", len(artwork.Pictures), totalPics, artwork.SourceURL)
+	}
 	ctx.Bot().EditMessageCaption(ctx, &telego.EditMessageCaptionParams{
 		ChatID:      telegoutil.ID(query.Message.GetChat().ID),
 		MessageID:   query.Message.GetMessageID(),
-		Caption:     fmt.Sprintf("正在发布: %s", artwork.SourceURL),
+		Caption:     captionPrefix,
 		ReplyMarkup: nil,
 	})
 	if err := serv.CancelDeletedByURL(ctx, sourceURL); err != nil {
@@ -109,14 +128,19 @@ func PostArtworkCallbackQuery(ctx *telegohandler.Context, query telego.CallbackQ
 			}
 			return nil
 		}
+		utils.DeleteExcludedPictures(ctx, store, dataID)
 		awEnt, err := serv.GetArtworkByURL(ctx, sourceURL)
 		if err != nil {
 			return oops.Wrapf(err, "failed to get created artwork by url")
 		}
+		doneCaption := fmt.Sprintf("发布成功: %s / %s\n%s", awEnt.Title, awEnt.GetSourceURL(), time.Now().Format("2006-01-02 15:04:05"))
+		if totalPics > 0 && len(artwork.Pictures) < totalPics {
+			doneCaption = fmt.Sprintf("发布成功 (%d/%d): %s / %s\n%s", len(artwork.Pictures), totalPics, awEnt.Title, awEnt.GetSourceURL(), time.Now().Format("2006-01-02 15:04:05"))
+		}
 		_, err = ctx.Bot().EditMessageCaption(ctx, &telego.EditMessageCaptionParams{
 			ChatID:      telegoutil.ID(query.Message.GetChat().ID),
 			MessageID:   query.Message.GetMessageID(),
-			Caption:     fmt.Sprintf("发布成功: %s / %s\n%s", awEnt.Title, awEnt.GetSourceURL(), time.Now().Format("2006-01-02 15:04:05")),
+			Caption:     doneCaption,
 			ReplyMarkup: telegoutil.InlineKeyboard(utils.GetPostedArtworkInlineKeyboardButton(awEnt, meta)),
 		})
 		return err
@@ -138,21 +162,22 @@ func PostArtworkCommand(ctx *telegohandler.Context, message telego.Message) erro
 	}
 	_, _, args := telegoutil.ParseCommand(message.Text)
 	if len(args) == 0 && message.ReplyToMessage == nil {
-		utils.ReplyMessage(ctx, message, "请提供作品链接, 或回复一条消息")
+		utils.ReplyMessage(ctx, message, "请提供作品链接, 或回复一条消息\n支持选图示例: /post -3 | /post -last | /post -21-30 | /post 1-3 5 | /post r18 -last")
 		return nil
 	}
 	var sourceURL string
-	if message.ReplyToMessage != nil {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+	var selArgs []string
+	for _, arg := range args {
 		if sourceURL == "" {
-			if len(args) == 0 {
-				utils.ReplyMessage(ctx, message, "不支持的链接")
-				return nil
+			if found := serv.FindSourceURL(arg); found != "" {
+				sourceURL = found
+				continue
 			}
 		}
+		selArgs = append(selArgs, arg)
 	}
-	if len(args) > 0 {
-		sourceURL = serv.FindSourceURL(args[0])
+	if sourceURL == "" && message.ReplyToMessage != nil {
+		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
 	}
 	if sourceURL == "" {
 		utils.ReplyMessage(ctx, message, "不支持的链接")
@@ -162,10 +187,6 @@ func PostArtworkCommand(ctx *telegohandler.Context, message telego.Message) erro
 	if awEnt != nil {
 		utils.ReplyMessage(ctx, message, "作品已存在")
 		return nil
-	}
-	msg, err := utils.ReplyMessage(ctx, message, "正在发布...")
-	if err == nil && msg != nil {
-		defer ctx.Bot().DeleteMessage(ctx, telegoutil.Delete(msg.Chat.ChatID(), msg.MessageID))
 	}
 	cachedArtwork, err := serv.GetOrFetchCachedArtwork(ctx, sourceURL)
 	if err != nil {
@@ -178,6 +199,32 @@ func PostArtworkCommand(ctx *telegohandler.Context, message telego.Message) erro
 		return nil
 	}
 	artwork := cachedArtwork.Artwork.Data()
+	totalPics := len(artwork.Pictures)
+	excluded, reverseR18, err := utils.ParsePostSelectionArgs(selArgs, totalPics)
+	if err != nil {
+		utils.ReplyMessage(ctx, message, "选图参数错误: "+err.Error())
+		return nil
+	}
+	if len(excluded) > 0 {
+		filtered, filterErr := utils.FilterCachedArtworkPictures(artwork, excluded)
+		if filterErr != nil {
+			utils.ReplyMessage(ctx, message, "选图参数错误: "+filterErr.Error())
+			return nil
+		}
+		artwork = filtered
+	}
+	if reverseR18 {
+		artwork.R18 = !artwork.R18
+	}
+
+	waitText := "正在发布..."
+	if totalPics > 0 && len(artwork.Pictures) < totalPics {
+		waitText = fmt.Sprintf("正在发布 (%d/%d)...", len(artwork.Pictures), totalPics)
+	}
+	msg, err := utils.ReplyMessage(ctx, message, waitText)
+	if err == nil && msg != nil {
+		defer ctx.Bot().DeleteMessage(ctx, telegoutil.Delete(msg.Chat.ChatID(), msg.MessageID))
+	}
 
 	meta, err := requireMeta(ctx)
 	if err != nil {
@@ -192,13 +239,13 @@ func PostArtworkCommand(ctx *telegohandler.Context, message telego.Message) erro
 		if err != nil {
 			return oops.Wrapf(err, "failed to get created artwork by url")
 		}
-		ctx.Bot().EditMessageText(ctx,
-			telegoutil.EditMessageText(msg.Chat.ChatID(),
-				message.MessageID,
-				fmt.Sprintf("发布成功: %s / %s", awEnt.Title, awEnt.GetSourceURL())).
-				WithReplyMarkup(
-					telegoutil.InlineKeyboard(utils.GetPostedArtworkInlineKeyboardButton(awEnt, meta)),
-				))
+		doneText := fmt.Sprintf("发布成功: %s / %s", awEnt.Title, awEnt.GetSourceURL())
+		if totalPics > 0 && len(artwork.Pictures) < totalPics {
+			doneText = fmt.Sprintf("发布成功 (%d/%d): %s / %s", len(artwork.Pictures), totalPics, awEnt.Title, awEnt.GetSourceURL())
+		}
+		_, _ = ctx.Bot().SendMessage(ctx, telegoutil.Message(message.Chat.ChatID(), doneText).
+			WithReplyParameters(&telego.ReplyParameters{MessageID: message.MessageID}).
+			WithReplyMarkup(telegoutil.InlineKeyboard(utils.GetPostedArtworkInlineKeyboardButton(awEnt, meta))))
 	}
 	return nil
 }
