@@ -1,12 +1,29 @@
-//go:build linux && cgo
+//go:build linux
 
 package imseek
 
-/*
-#include <malloc.h>
-*/
-import "C"
+import (
+	"runtime/debug"
+	"sync"
+
+	"github.com/ebitengine/purego"
+)
+
+var (
+	mallocTrimOnce sync.Once
+	mallocTrimFn   func(uintptr) int32
+)
 
 func trimProcessMemory() {
-	C.malloc_trim(0)
+	debug.FreeOSMemory()
+	mallocTrimOnce.Do(func() {
+		libc, err := purego.Dlopen("libc.so.6", purego.RTLD_LAZY|purego.RTLD_LOCAL)
+		if err != nil {
+			return
+		}
+		purego.RegisterLibFunc(&mallocTrimFn, libc, "malloc_trim")
+	})
+	if mallocTrimFn != nil {
+		mallocTrimFn(0)
+	}
 }

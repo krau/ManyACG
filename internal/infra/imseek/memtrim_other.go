@@ -1,5 +1,9 @@
-//go:build !linux || !cgo
+//go:build !linux
 
 package imseek
 
-func trimProcessMemory() {}
+import "runtime/debug"
+
+func trimProcessMemory() {
+	debug.FreeOSMemory()
+}
