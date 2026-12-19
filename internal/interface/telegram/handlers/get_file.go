@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"strconv"
@@ -9,8 +8,6 @@ import (
 	"github.com/krau/ManyACG/internal/interface/telegram/handlers/utils"
 	"github.com/krau/ManyACG/internal/interface/telegram/metautil"
 	"github.com/krau/ManyACG/internal/model/entity"
-	"github.com/krau/ManyACG/internal/model/query"
-	"github.com/krau/ManyACG/internal/pkg/mediatool"
 	"github.com/krau/ManyACG/internal/service"
 	"github.com/krau/ManyACG/internal/shared"
 	"github.com/krau/ManyACG/internal/shared/errs"
@@ -38,7 +35,7 @@ func GetArtworkFiles(ctx *telegohandler.Context, message telego.Message) error {
 		return err
 	}
 	if sourceURL == "" {
-		getPictureByHash := func() *entity.Picture {
+		getPictureByImage := func() *entity.Picture {
 			if message.ReplyToMessage == nil {
 				return nil
 			}
@@ -46,22 +43,14 @@ func GetArtworkFiles(ctx *telegohandler.Context, message telego.Message) error {
 			if err != nil {
 				return nil
 			}
-			hash, err := mediatool.GetImagePhashFromReader(bytes.NewReader(file))
-			if err != nil {
+			hits, err := serv.SearchPicturesByImage(ctx, file, 10, 1)
+			if err != nil || len(hits) == 0 {
 				return nil
 			}
-			pictures, err := serv.QueryPicturesByPhash(ctx, query.PicturesPhash{
-				Input:    hash,
-				Limit:    1,
-				Distance: 10,
-			})
-			if err != nil || len(pictures) == 0 {
-				return nil
-			}
-			return pictures[0]
+			return hits[0].Picture
 		}
-		picture := getPictureByHash()
-		if picture == nil {
+		picture := getPictureByImage()
+		if picture == nil || picture.Artwork == nil {
 			helpText := fmt.Sprintf(`
 <b>使用 /files 命令回复一条含有图片或支持的链接的消息, 或在参数中提供作品链接, 将发送作品全部原图文件</b>
 

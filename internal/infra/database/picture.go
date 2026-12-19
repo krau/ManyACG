@@ -60,22 +60,28 @@ func (d *DB) QueryPicturesByPhash(ctx context.Context, que query.PicturesPhash) 
 		return nil, err
 	}
 	rows, err := d.db.WithContext(ctx).Model(&entity.Picture{}).
+		Select("id", "artwork_id", "phash").
 		Where("phash IS NOT NULL AND phash <> ''").Rows()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
-	var result []*entity.Picture
+	type phashRow struct {
+		ID        ouid.OUID
+		ArtworkID ouid.OUID
+		Phash     string
+	}
+	var matched []phashRow
 	for rows.Next() {
-		var pic entity.Picture
-		if err := d.db.ScanRows(rows, &pic); err != nil {
+		var row phashRow
+		if err := rows.Scan(&row.ID, &row.ArtworkID, &row.Phash); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		if pic.Phash == "" {
+		if row.Phash == "" {
 			continue
 		}
-		picHash, err := goimagehash.ImageHashFromString(pic.Phash)
+		picHash, err := goimagehash.ImageHashFromString(row.Phash)
 		if err != nil {
 			continue
 		}
@@ -84,16 +90,30 @@ func (d *DB) QueryPicturesByPhash(ctx context.Context, que query.PicturesPhash) 
 			continue
 		}
 		if distance <= que.Distance {
-			aw, err := d.GetArtworkByID(ctx, pic.ArtworkID)
-			if err != nil {
-				continue
-			}
-			pic.Artwork = aw
-			result = append(result, &pic)
-			if que.Limit > 0 && len(result) >= que.Limit {
+			matched = append(matched, row)
+			if que.Limit > 0 && len(matched) >= que.Limit {
 				break
 			}
 		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	result := make([]*entity.Picture, 0, len(matched))
+	for _, m := range matched {
+		pic, err := d.GetPictureByID(ctx, m.ID)
+		if err != nil {
+			continue
+		}
+		aw, err := d.GetArtworkByID(ctx, m.ArtworkID)
+		if err != nil {
+			continue
+		}
+		pic.Artwork = aw
+		result = append(result, pic)
 	}
 	return result, nil
 }

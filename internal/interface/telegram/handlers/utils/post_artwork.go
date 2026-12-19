@@ -12,7 +12,6 @@ import (
 	"github.com/krau/ManyACG/internal/interface/telegram/metautil"
 	"github.com/krau/ManyACG/internal/model/command"
 	"github.com/krau/ManyACG/internal/model/entity"
-	"github.com/krau/ManyACG/internal/model/query"
 	"github.com/krau/ManyACG/internal/pkg/mediatool"
 	"github.com/krau/ManyACG/internal/service"
 	"github.com/krau/ManyACG/internal/shared"
@@ -359,21 +358,11 @@ func doPostAndCreateArtwork(
 
 	editReplyMarkupText("已发布到频道, 正在检测重复图片...")
 	for i, pic := range newEnt.Pictures {
-		similars, err := serv.QueryPicturesByPhash(ctx, query.PicturesPhash{Input: pic.Phash, Distance: 10, Limit: 20})
+		sims, err := serv.FindSimilarPictures(ctx, pic, 20)
 		if err != nil {
-			log.Error("failed to query pictures by phash", "phash", pic.Phash, "err", err)
+			log.Error("failed to find similar pictures", "picture_id", pic.ID, "err", err)
 			editReplyMarkupText(fmt.Sprintf("检测第%d张图片重复失败, 作品已发布", i+1))
 			continue
-		}
-		if len(similars) == 0 {
-			continue
-		}
-		sims := make([]*entity.Picture, 0, len(similars))
-		for _, sim := range similars {
-			if sim.ArtworkID == ent.ID {
-				continue
-			}
-			sims = append(sims, sim)
 		}
 		if len(sims) == 0 {
 			continue

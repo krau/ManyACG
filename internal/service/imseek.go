@@ -23,6 +23,8 @@ type PictureSearchHit struct {
 	Source string
 }
 
+const dedupMinScore float32 = 0.65
+
 func (s *Service) SearchPicturesByImage(ctx context.Context, imageBytes []byte, phashDistance, limit int) ([]PictureSearchHit, error) {
 	if limit <= 0 {
 		limit = 10
@@ -31,93 +33,126 @@ func (s *Service) SearchPicturesByImage(ctx context.Context, imageBytes []byte, 
 		phashDistance = 10
 	}
 
-	type acc struct {
-		pic     *entity.Picture
-		score   float32
-		phash   bool
-		feature bool
-	}
-	byID := map[string]*acc{}
-
-	// visual embedding search first (pgvector HNSW); results guide whether phash scan is needed.
+	// Use visual embedding search (pgvector HNSW) when enabled; only fall back to
+	// full-table phash scan when imseek is disabled or returns an error.
 	if s.imseek != nil && s.imseek.Enabled() {
 		hits, err := s.imseek.Search(ctx, imageBytes, imseek.SearchOpts{Count: limit})
-		if err != nil {
-			log.Warn("imseek feature search failed", "err", err)
-		} else {
+		if err == nil {
+			byID := make(map[string]*PictureSearchHit, len(hits))
 			for _, h := range hits {
 				pic, err := s.resolveImseekHit(ctx, h)
 				if err != nil || pic == nil {
 					continue
 				}
 				resolvedID := pic.ID.Hex()
-				if a, ok := byID[resolvedID]; ok {
-					a.feature = true
-					if h.Score > a.score {
-						a.score = h.Score
+				if existing, ok := byID[resolvedID]; ok {
+					if h.Score > existing.Score {
+						existing.Score = h.Score
 					}
 					continue
 				}
-				byID[resolvedID] = &acc{pic: pic, score: h.Score, feature: true}
+				byID[resolvedID] = &PictureSearchHit{Picture: pic, Score: h.Score, Source: "feature"}
 			}
+			out := make([]PictureSearchHit, 0, len(byID))
+			for _, hit := range byID {
+				out = append(out, *hit)
+			}
+			sort.SliceStable(out, func(i, j int) bool {
+				if out[i].Score != out[j].Score {
+					return out[i].Score > out[j].Score
+				}
+				return out[i].Picture.ID.Hex() < out[j].Picture.ID.Hex()
+			})
+			if len(out) > limit {
+				out = out[:limit]
+			}
+			return out, nil
 		}
+		log.Warn("imseek feature search failed, falling back to phash", "err", err)
 	}
 
-	// phash scan only if feature search didn't fill enough results.
-	if len(byID) < limit {
-		hash, err := getPhashFromBytes(imageBytes)
-		if err == nil && hash != "" {
-			pics, err := s.QueryPicturesByPhash(ctx, query.PicturesPhash{
-				Input:    hash,
-				Distance: phashDistance,
-				Limit:    limit,
+	hash, err := getPhashFromBytes(imageBytes)
+	if err != nil || hash == "" {
+		return nil, nil
+	}
+	pics, err := s.QueryPicturesByPhash(ctx, query.PicturesPhash{
+		Input:    hash,
+		Distance: phashDistance,
+		Limit:    limit,
+	})
+	if err != nil {
+		log.Warn("phash search failed", "err", err)
+		return nil, nil
+	}
+	out := make([]PictureSearchHit, 0, len(pics))
+	for _, p := range pics {
+		out = append(out, PictureSearchHit{Picture: p, Source: "phash"})
+	}
+	return out, nil
+}
+
+// FindSimilarPictures finds existing pictures visually similar to pic from other artworks.
+// Uses imseek (pgvector HNSW) when enabled and falls back to phash scan otherwise.
+func (s *Service) FindSimilarPictures(ctx context.Context, pic *entity.Picture, limit int) ([]*entity.Picture, error) {
+	if pic == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+
+	if s.imseek != nil && s.imseek.Enabled() {
+		data, err := s.loadPictureBytesForImseek(ctx, pic)
+		if err != nil {
+			log.Warn("imseek dedup load picture failed, falling back to phash", "picture_id", pic.ID, "err", err)
+		} else {
+			hits, err := s.imseek.Search(ctx, data, imseek.SearchOpts{
+				Count:    limit + 10,
+				MinScore: dedupMinScore,
 			})
-			if err != nil {
-				log.Warn("phash search failed", "err", err)
-			} else {
-				for _, p := range pics {
-					id := p.ID.Hex()
-					if a, ok := byID[id]; ok {
-						a.phash = true
-					} else {
-						byID[id] = &acc{pic: p, phash: true}
+			if err == nil {
+				seen := make(map[ouid.OUID]struct{}, len(hits))
+				out := make([]*entity.Picture, 0, min(limit, len(hits)))
+				for _, h := range hits {
+					sim, err := s.resolveImseekHit(ctx, h)
+					if err != nil || sim == nil || sim.Artwork == nil {
+						continue
+					}
+					if !pic.ArtworkID.IsZero() && sim.ArtworkID == pic.ArtworkID {
+						continue
+					}
+					if _, dup := seen[sim.ID]; dup {
+						continue
+					}
+					seen[sim.ID] = struct{}{}
+					out = append(out, sim)
+					if len(out) >= limit {
+						break
 					}
 				}
+				return out, nil
 			}
+			log.Warn("imseek dedup search failed, falling back to phash", "picture_id", pic.ID, "err", err)
 		}
 	}
 
-	out := make([]PictureSearchHit, 0, len(byID))
-	for _, a := range byID {
-		src := "phash"
-		if a.phash && a.feature {
-			src = "both"
-		} else if a.feature {
-			src = "feature"
-		}
-		out = append(out, PictureSearchHit{Picture: a.pic, Score: a.score, Source: src})
+	if pic.Phash == "" {
+		return nil, nil
 	}
-	// both > phash > feature; then by score; then by picture id for stability
-	rank := map[string]int{"both": 0, "phash": 1, "feature": 2}
-	sort.SliceStable(out, func(i, j int) bool {
-		ri, rj := rank[out[i].Source], rank[out[j].Source]
-		if ri != rj {
-			return ri < rj
-		}
-		if out[i].Score != out[j].Score {
-			return out[i].Score > out[j].Score
-		}
-		idi, idj := "", ""
-		if out[i].Picture != nil {
-			idi = out[i].Picture.ID.Hex()
-		}
-		if out[j].Picture != nil {
-			idj = out[j].Picture.ID.Hex()
-		}
-		return idi < idj
+	similars, err := s.QueryPicturesByPhash(ctx, query.PicturesPhash{
+		Input:    pic.Phash,
+		Distance: 10,
+		Limit:    limit,
 	})
-	if len(out) > limit {
-		out = out[:limit]
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*entity.Picture, 0, len(similars))
+	for _, sim := range similars {
+		if !pic.ArtworkID.IsZero() && sim.ArtworkID == pic.ArtworkID {
+			continue
+		}
+		out = append(out, sim)
 	}
 	return out, nil
 }
