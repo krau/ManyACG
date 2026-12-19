@@ -90,7 +90,10 @@ func DefaultConfig() Config {
 
 func Disabled() Engine { return &noopEngine{} }
 
-const defaultMaxDecodePixels = uint64(50_000_000)
+const (
+	defaultMaxDecodePixels = uint64(50_000_000)
+	vipsFallbackMaxEdge    = 1024
+)
 
 type engine struct {
 	cfg        Config
@@ -181,16 +184,20 @@ func (e *engine) ensureDimIndexed(ctx context.Context, dim int) error {
 func decodeImageChecked(imageBytes []byte) (image.Image, error) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(imageBytes))
 	if err != nil {
-		return nil, err
+		return decodeImageFallback(imageBytes, vipsFallbackMaxEdge, err)
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 {
 		return nil, fmt.Errorf("invalid image dimensions %dx%d", cfg.Width, cfg.Height)
 	}
 	if uint64(cfg.Width)*uint64(cfg.Height) > defaultMaxDecodePixels {
-		return nil, fmt.Errorf("image resolution %dx%d exceeds limit of %d pixels", cfg.Width, cfg.Height, defaultMaxDecodePixels)
+		limitErr := fmt.Errorf("image resolution %dx%d exceeds limit of %d pixels", cfg.Width, cfg.Height, defaultMaxDecodePixels)
+		return decodeImageFallback(imageBytes, vipsFallbackMaxEdge, limitErr)
 	}
 	img, _, err := image.Decode(bytes.NewReader(imageBytes))
-	return img, err
+	if err != nil {
+		return decodeImageFallback(imageBytes, vipsFallbackMaxEdge, err)
+	}
+	return img, nil
 }
 
 func (e *engine) Enabled() bool        { return true }
