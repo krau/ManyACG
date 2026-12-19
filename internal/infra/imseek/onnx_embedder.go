@@ -46,6 +46,7 @@ type ONNXEmbedder struct {
 	cond          *sync.Cond
 	closed        bool
 	inFlight      int
+	unloading     int
 	engine        *ort.Engine
 	releaseEngine func()
 	session       *ort.Session
@@ -269,7 +270,17 @@ func (e *ONNXEmbedder) unloadIfIdle() {
 	e.engine = nil
 	e.releaseEngine = nil
 	e.idleTimer = nil
+	e.unloading++
 	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		e.unloading--
+		if e.unloading == 0 {
+			e.cond.Broadcast()
+		}
+		e.mu.Unlock()
+	}()
 
 	e.runMu.Lock()
 	sess.Close()
@@ -358,7 +369,7 @@ func (e *ONNXEmbedder) Close() error {
 		e.idleTimer.Stop()
 		e.idleTimer = nil
 	}
-	for e.inFlight > 0 {
+	for e.inFlight > 0 || e.unloading > 0 {
 		e.cond.Wait()
 	}
 	sess := e.session

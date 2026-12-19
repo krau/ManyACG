@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/unvgo/ouid"
 	"gorm.io/gorm"
@@ -17,7 +18,8 @@ const (
 
 // PGStore stores and searches picture embeddings directly inside PostgreSQL using pgvector.
 type PGStore struct {
-	db *gorm.DB
+	db            *gorm.DB
+	iterativeScan atomic.Bool
 }
 
 func NewPGStore(db *gorm.DB) (*PGStore, error) {
@@ -31,8 +33,18 @@ func NewPGStore(db *gorm.DB) (*PGStore, error) {
 }
 
 func (s *PGStore) EnsureSchema(ctx context.Context, dim int) error {
+	var hasVector bool
+	if err := s.db.WithContext(ctx).Raw(
+		`SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')`,
+	).Scan(&hasVector).Error; err != nil {
+		return fmt.Errorf("imseek pgstore check vector extension: %w", err)
+	}
+	if !hasVector {
+		if err := s.db.WithContext(ctx).Exec(`CREATE EXTENSION IF NOT EXISTS vector`).Error; err != nil {
+			return fmt.Errorf("imseek pgstore create vector extension: %w", err)
+		}
+	}
 	stmts := []string{
-		`CREATE EXTENSION IF NOT EXISTS vector`,
 		`CREATE TABLE IF NOT EXISTS picture_embeddings (
 			picture_id    uuid PRIMARY KEY REFERENCES pictures(id) ON DELETE CASCADE,
 			artwork_id    uuid NOT NULL,
@@ -48,6 +60,12 @@ func (s *PGStore) EnsureSchema(ctx context.Context, dim int) error {
 		if err := s.db.WithContext(ctx).Exec(q).Error; err != nil {
 			return fmt.Errorf("imseek pgstore schema: %w", err)
 		}
+	}
+	var hasIterativeScan bool
+	if err := s.db.WithContext(ctx).Raw(
+		`SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan')`,
+	).Scan(&hasIterativeScan).Error; err == nil {
+		s.iterativeScan.Store(hasIterativeScan)
 	}
 	if dim > 0 {
 		if err := s.ensureDimIndex(ctx, dim); err != nil {
@@ -155,16 +173,14 @@ func (s *PGStore) Search(ctx context.Context, modelVersion string, vec []float32
 			ORDER BY similarity DESC
 			LIMIT ?`, dim, dim, dim, dim, dim, dim, dim, dim, dim)
 		err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Exec(fmt.Sprintf(`SET LOCAL hnsw.ef_search = %d`, efSearch)).Error; err != nil {
+			// Use parameterized set_config() instead of interpolated SET LOCAL / SAVEPOINT
+			// so GORM's PrepareStmt cache stays bounded and avoids utility-statement issues.
+			if err := tx.Exec(`SELECT set_config('hnsw.ef_search', ?, true)`, strconv.Itoa(efSearch)).Error; err != nil {
 				return err
 			}
-			// iterative_scan is available on pgvector >= 0.8; wrap in a savepoint so
-			// older pgvector versions do not abort the enclosing transaction.
-			if tx.Exec(`SAVEPOINT sp_imseek_iter`).Error == nil {
-				if tx.Exec(`SET LOCAL hnsw.iterative_scan = 'relaxed_order'`).Error != nil {
-					_ = tx.Exec(`ROLLBACK TO SAVEPOINT sp_imseek_iter`).Error
-				} else {
-					_ = tx.Exec(`RELEASE SAVEPOINT sp_imseek_iter`).Error
+			if s.iterativeScan.Load() {
+				if err := tx.Exec(`SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)`).Error; err != nil {
+					return err
 				}
 			}
 			return tx.Raw(q, modelVersion, vecLit, coarse, vecLit, vecLit, opts.MinScore, count).Scan(&rows).Error

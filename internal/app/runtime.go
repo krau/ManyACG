@@ -121,6 +121,8 @@ func NewRuntime(ctx context.Context, cfg runtimecfg.Config) (*Runtime, error) {
 			InputSize:         imCfg.InputSize,
 			Dim:               imCfg.Dim,
 			Pooling:           imCfg.Pooling,
+			Mean:              imCfg.MeanTriplet(),
+			Std:               imCfg.StdTriplet(),
 			Count:             imCfg.Count,
 			MinScore:          imCfg.MinScore,
 			CoarseCandidates:  imCfg.CoarseCandidates,

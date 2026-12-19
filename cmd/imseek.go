@@ -98,6 +98,8 @@ func openImseekRuntime(ctx context.Context) (*imseekRuntime, error) {
 		InputSize:         imCfg.InputSize,
 		Dim:               imCfg.Dim,
 		Pooling:           imCfg.Pooling,
+		Mean:              imCfg.MeanTriplet(),
+		Std:               imCfg.StdTriplet(),
 		Count:             imCfg.Count,
 		MinScore:          imCfg.MinScore,
 		CoarseCandidates:  imCfg.CoarseCandidates,

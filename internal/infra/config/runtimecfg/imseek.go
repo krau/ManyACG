@@ -2,6 +2,7 @@ package runtimecfg
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -21,9 +22,11 @@ type ImseekConfig struct {
 	IdleUnloadSeconds uint   `toml:"idle_unload_seconds" mapstructure:"idle_unload_seconds" json:"idle_unload_seconds" yaml:"idle_unload_seconds"`
 
 	// Optional overrides for custom or non-default models.
-	InputSize int    `toml:"input_size" mapstructure:"input_size" json:"input_size" yaml:"input_size"`
-	Dim       int    `toml:"dim" mapstructure:"dim" json:"dim" yaml:"dim"`
-	Pooling   string `toml:"pooling" mapstructure:"pooling" json:"pooling" yaml:"pooling"`
+	InputSize int       `toml:"input_size" mapstructure:"input_size" json:"input_size" yaml:"input_size"`
+	Dim       int       `toml:"dim" mapstructure:"dim" json:"dim" yaml:"dim"`
+	Pooling   string    `toml:"pooling" mapstructure:"pooling" json:"pooling" yaml:"pooling"`
+	Mean      []float32 `toml:"mean" mapstructure:"mean" json:"mean" yaml:"mean"`
+	Std       []float32 `toml:"std" mapstructure:"std" json:"std" yaml:"std"`
 
 	Count            int     `toml:"count" mapstructure:"count" json:"count" yaml:"count"`
 	MinScore         float32 `toml:"min_score" mapstructure:"min_score" json:"min_score" yaml:"min_score"`
@@ -78,7 +81,20 @@ func (c ImseekConfig) Validate() error {
 	if c.CoarseCandidates < 0 {
 		return fmt.Errorf("imseek.coarse_candidates must not be negative")
 	}
-	if c.MinScore < 0 || c.MinScore > 1 {
+	if len(c.Mean) != 0 || len(c.Std) != 0 {
+		if len(c.Mean) != 3 || len(c.Std) != 3 {
+			return fmt.Errorf("imseek.mean and imseek.std must both have 3 values when specified")
+		}
+		for i := range 3 {
+			if math.IsNaN(float64(c.Mean[i])) || math.IsInf(float64(c.Mean[i]), 0) {
+				return fmt.Errorf("imseek.mean[%d] must be finite", i)
+			}
+			if math.IsNaN(float64(c.Std[i])) || math.IsInf(float64(c.Std[i]), 0) || c.Std[i] <= 0 {
+				return fmt.Errorf("imseek.std[%d] must be finite and positive", i)
+			}
+		}
+	}
+	if !(c.MinScore >= 0 && c.MinScore <= 1) {
 		return fmt.Errorf("imseek.min_score must be in [0, 1]")
 	}
 	switch strings.ToLower(strings.TrimSpace(c.SearchMode)) {
@@ -87,4 +103,18 @@ func (c ImseekConfig) Validate() error {
 		return fmt.Errorf("imseek.search_mode must be bq or exact")
 	}
 	return nil
+}
+
+func (c ImseekConfig) MeanTriplet() [3]float32 {
+	if len(c.Mean) != 3 {
+		return [3]float32{}
+	}
+	return [3]float32{c.Mean[0], c.Mean[1], c.Mean[2]}
+}
+
+func (c ImseekConfig) StdTriplet() [3]float32 {
+	if len(c.Std) != 3 {
+		return [3]float32{}
+	}
+	return [3]float32{c.Std[0], c.Std[1], c.Std[2]}
 }

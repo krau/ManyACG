@@ -52,20 +52,18 @@ func makeReleaser(target *ort.Engine) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			var toClose *ort.Engine
 			mu.Lock()
+			defer mu.Unlock()
 			if shared == target {
 				refCount--
 				if refCount <= 0 {
-					toClose = shared
+					// Close synchronously under mu so a concurrent Acquire cannot
+					// initialize a new global OrtEnv while the old one is still tearing down.
+					shared.Close()
 					shared = nil
 					sharedPath = ""
 					refCount = 0
 				}
-			}
-			mu.Unlock()
-			if toClose != nil {
-				toClose.Close()
 			}
 		})
 	}

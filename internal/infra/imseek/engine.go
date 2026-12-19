@@ -64,6 +64,8 @@ type Config struct {
 	InputSize int
 	Dim       int
 	Pooling   string
+	Mean      [3]float32
+	Std       [3]float32
 
 	Count            int
 	MinScore         float32
@@ -117,6 +119,8 @@ func Init(ctx context.Context, db *gorm.DB, cfg Config) (Engine, error) {
 			InputSize:    cfg.InputSize,
 			Dim:          cfg.Dim,
 			Pooling:      cfg.Pooling,
+			Mean:         cfg.Mean,
+			Std:          cfg.Std,
 		},
 		RuntimePath:       cfg.RuntimePath,
 		ExecutionProvider: cfg.ExecutionProvider,

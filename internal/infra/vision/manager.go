@@ -25,8 +25,10 @@ type manager struct {
 	idleUnload      time.Duration
 
 	mu            sync.Mutex
+	cond          *sync.Cond
 	closed        bool
 	inFlight      int
+	unloading     int
 	engine        *ort.Engine
 	releaseEngine func()
 	detector      *yoloDetector
@@ -126,6 +128,7 @@ func Init(ctx context.Context, cfg runtimecfg.VisionConfig) (Engine, error) {
 		sessionConfig:   sessionConfig,
 		idleUnload:      time.Duration(cfg.IdleUnloadSeconds) * time.Second,
 	}
+	mgr.cond = sync.NewCond(&mgr.mu)
 	// If idle unloading is disabled, load the session eagerly as before.
 	if mgr.idleUnload == 0 {
 		if err := mgr.Warmup(ctx); err != nil {
@@ -192,11 +195,16 @@ func (m *manager) releaseDetector() {
 	if m.inFlight > 0 {
 		m.inFlight--
 	}
-	if m.inFlight == 0 && !m.closed && m.idleUnload > 0 && m.detector != nil {
-		if m.idleTimer != nil {
-			m.idleTimer.Stop()
+	if m.inFlight == 0 {
+		if m.cond != nil {
+			m.cond.Broadcast()
 		}
-		m.idleTimer = time.AfterFunc(m.idleUnload, m.unloadIfIdle)
+		if !m.closed && m.idleUnload > 0 && m.detector != nil {
+			if m.idleTimer != nil {
+				m.idleTimer.Stop()
+			}
+			m.idleTimer = time.AfterFunc(m.idleUnload, m.unloadIfIdle)
+		}
 	}
 }
 
@@ -212,7 +220,17 @@ func (m *manager) unloadIfIdle() {
 	m.engine = nil
 	m.releaseEngine = nil
 	m.idleTimer = nil
+	m.unloading++
 	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		m.unloading--
+		if m.unloading == 0 && m.cond != nil {
+			m.cond.Broadcast()
+		}
+		m.mu.Unlock()
+	}()
 
 	detector.Close()
 	if releaseEngine != nil {
@@ -274,6 +292,12 @@ func (m *manager) Close() error {
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 		m.idleTimer = nil
+	}
+	for m.inFlight > 0 || m.unloading > 0 {
+		if m.cond == nil {
+			break
+		}
+		m.cond.Wait()
 	}
 	detector := m.detector
 	releaseEngine := m.releaseEngine
