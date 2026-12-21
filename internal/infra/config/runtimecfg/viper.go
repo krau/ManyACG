@@ -243,6 +243,7 @@ func loadConfig() Config {
 
 		"source.pixiv.img_proxy":             "pximg.manyacg.top",
 		"source.twitter.fx_twitter_domain":   "fxtwitter.com",
+		"source.twitter.vx_twitter_domain":   "vxtwitter.com",
 		"internal.gateway.addr":              "",
 		"internal.gateway.authorized_keys":   "",
 		"internal.gateway.ssh":               false,

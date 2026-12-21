@@ -20,6 +20,7 @@ type SourcePixivConfig struct {
 
 type SourceTwitterConfig struct {
 	FxTwitterDomain string `toml:"fx_twitter_domain" mapstructure:"fx_twitter_domain" json:"fx_twitter_domain" yaml:"fx_twitter_domain"`
+	VxTwitterDomain string `toml:"vx_twitter_domain" mapstructure:"vx_twitter_domain" json:"vx_twitter_domain" yaml:"vx_twitter_domain"`
 	Disable         bool   `toml:"disable" mapstructure:"disable" json:"disable" yaml:"disable"`
 }
 
