@@ -205,11 +205,15 @@ func HandleFetchArtwork(ctx fiber.Ctx) error {
 	var existing *entity.Artwork
 	if aw, err := serv.GetArtworkByURL(requestCtx, artwork.GetSourceURL()); err == nil {
 		existing = aw
+	} else if !errors.Is(err, errs.ErrRecordNotFound) {
+		return err
 	}
 	var deleted *entity.DeletedRecord
 	if existing == nil {
 		if rec, err := serv.GetDeletedByURL(requestCtx, artwork.GetSourceURL()); err == nil {
 			deleted = rec
+		} else if !errors.Is(err, errs.ErrRecordNotFound) {
+			return err
 		}
 	}
 

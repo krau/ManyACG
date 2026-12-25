@@ -7,6 +7,7 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/krau/ManyACG/pkg/osutil"
 	"github.com/krau/ManyACG/pkg/strutil"
 	"github.com/samber/oops"
+	"github.com/unvgo/ouid"
 	_ "golang.org/x/image/webp"
 )
 
@@ -107,11 +109,11 @@ func (s *Service) DownloadAndDecodePicture(ctx context.Context, url string) (*os
 	return file, img, nil
 }
 
-// GetCachedPicturePreviewFile returns a local file path for a cached picture at the requested size
-// ("thumb", "regular", or "original"), along with a cleanup callback and detected MIME type.
-func (s *Service) GetCachedPicturePreviewFile(ctx context.Context, pic *entity.CachedPicture, size string) (string, func(), string, error) {
+// GetCachedPicturePreviewFile returns an open reader for a cached picture at the requested size
+// ("thumb", "regular", or "original") and its detected MIME type. Callers must close the returned reader.
+func (s *Service) GetCachedPicturePreviewFile(ctx context.Context, pic *entity.CachedPicture, size string) (io.ReadCloser, string, error) {
 	if pic == nil {
-		return "", nil, "", oops.New("picture is nil")
+		return nil, "", oops.New("picture is nil")
 	}
 	switch size {
 	case "thumb", "regular", "original":
@@ -137,14 +139,21 @@ func (s *Service) GetCachedPicturePreviewFile(ctx context.Context, pic *entity.C
 					mimeStr = mtype.String()
 				}
 			}
-			return f.Name(), func() { _ = f.Close() }, mimeStr, nil
+			return f, mimeStr, nil
 		}
 		log.Warn("failed to get cached picture from storage, falling back to download", "err", err)
 	}
 
+	// Coordinate with DownloadAndDecodePicture so a concurrent cache eviction cannot remove the file before it is opened.
+	lock, err := acquirePictureCacheLock(ctx, pic.Original)
+	if err != nil {
+		return nil, "", err
+	}
+	defer releasePictureCacheLock(pic.Original, lock)
+
 	origFile, err := s.DownloadOriginFile(ctx, pic.Original)
 	if err != nil {
-		return "", nil, "", oops.Wrapf(err, "download cached picture")
+		return nil, "", oops.Wrapf(err, "download cached picture")
 	}
 
 	if size == "original" {
@@ -152,7 +161,7 @@ func (s *Service) GetCachedPicturePreviewFile(ctx context.Context, pic *entity.C
 		if mtype, mErr := mimetype.DetectFile(origFile.Name()); mErr == nil && mtype != nil {
 			mimeStr = mtype.String()
 		}
-		return origFile.Name(), func() { _ = origFile.Close() }, mimeStr, nil
+		return origFile, mimeStr, nil
 	}
 
 	maxEdge := 1600
@@ -166,9 +175,9 @@ func (s *Service) GetCachedPicturePreviewFile(ctx context.Context, pic *entity.C
 	previewDir := filepath.Join(cacheDir, "preview")
 	if err := os.MkdirAll(previewDir, 0o755); err != nil {
 		_ = origFile.Close()
-		return "", nil, "", oops.Wrapf(err, "create preview dir")
+		return nil, "", oops.Wrapf(err, "create preview dir")
 	}
-	targetBase := filepath.Join(previewDir, fmt.Sprintf("%s_%s.tmp-preview.jpg", strutil.MD5Hash(pic.Original), size))
+	targetBase := filepath.Join(previewDir, fmt.Sprintf("%s_%s_%s.tmp-preview.jpg", strutil.MD5Hash(pic.Original), size, ouid.New().Hex()))
 	compressedPath, err := mediatool.CompressImg(origFile.Name(), targetBase, "jpg", maxEdge)
 	if err != nil {
 		// Fallback to original file if compression fails (e.g. animated or exotic format).
@@ -177,12 +186,17 @@ func (s *Service) GetCachedPicturePreviewFile(ctx context.Context, pic *entity.C
 		if mtype, mErr := mimetype.DetectFile(origFile.Name()); mErr == nil && mtype != nil {
 			mimeStr = mtype.String()
 		}
-		return origFile.Name(), func() { _ = origFile.Close() }, mimeStr, nil
+		return origFile, mimeStr, nil
 	}
 	_ = origFile.Close()
 	mimeStr := "image/jpeg"
 	if mtype, mErr := mimetype.DetectFile(compressedPath); mErr == nil && mtype != nil {
 		mimeStr = mtype.String()
 	}
-	return compressedPath, func() { _ = os.Remove(compressedPath) }, mimeStr, nil
+	tempFile, err := osutil.OpenTemp(compressedPath)
+	if err != nil {
+		_ = os.Remove(compressedPath)
+		return nil, "", oops.Wrapf(err, "open compressed preview")
+	}
+	return tempFile, mimeStr, nil
 }

@@ -287,15 +287,24 @@ func TestRestConfigValidationAndAdminAddrIsolation(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/artworks/publish", strings.NewReader(`{}`))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := sIso.restApp.MainApp().Test(req)
-	if err != nil || resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 on MainApp for /api/v1/admin/*, got %v err=%v", resp.StatusCode, err)
+	if err != nil {
+		t.Fatalf("MainApp request failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on MainApp for /api/v1/admin/*, got %d", resp.StatusCode)
+	}
+	if sIso.restApp.MainApp().Config().BodyLimit != fiber.DefaultBodyLimit {
+		t.Fatalf("isolated MainApp should keep default BodyLimit (%d), got %d", fiber.DefaultBodyLimit, sIso.restApp.MainApp().Config().BodyLimit)
 	}
 	isoReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/artworks/publish", strings.NewReader(`{}`))
 	isoReq.Header.Set("Content-Type", "application/json")
 	isoReq.Header.Set("Origin", "https://evil.example")
 	isoResp, err := sIso.restApp.AdminApp().Test(isoReq)
-	if err != nil || isoResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on AdminApp, got %v err=%v", isoResp.StatusCode, err)
+	if err != nil {
+		t.Fatalf("AdminApp request failed: %v", err)
+	}
+	if isoResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on AdminApp, got %d", isoResp.StatusCode)
 	}
 	if got := isoResp.Header.Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("isolated AdminApp should not send wildcard CORS header, got %q", got)
@@ -398,13 +407,28 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 	}
 	data := body["data"].(map[string]any)
 	cacheID := data["cache_id"].(string)
+	pics := data["pictures"].([]any)
+	if len(pics) != 2 {
+		t.Fatalf("expected 2 fetched pictures, got %d", len(pics))
+	}
+	pic0 := pics[0].(map[string]any)
+	pic1 := pics[1].(map[string]any)
+	if !strings.Contains(pic0["preview_path"].(string), cacheID+"/picture/0") {
+		t.Fatalf("unexpected preview_path on pic0: %v", pic0["preview_path"])
+	}
+	if promo, _ := pic1["suspicious_promo"].(bool); !promo {
+		t.Fatalf("expected pic1 to be flagged suspicious_promo=true, got %v", pic1)
+	}
 
 	// 3. Cross-namespace cache_id probing is rejected with 400.
 	badCacheReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/artworks/cache/telegram:bot:username:1/picture/0", nil)
 	badCacheReq.Header.Set("X-API-KEY", "key_sudo")
 	badCacheResp, err := adminApp.Test(badCacheReq)
-	if err != nil || badCacheResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 on non-OUID cache_id, got %d err=%v", badCacheResp.StatusCode, err)
+	if err != nil {
+		t.Fatalf("bad cache_id request failed: %v", err)
+	}
+	if badCacheResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on non-OUID cache_id, got %d", badCacheResp.StatusCode)
 	}
 
 	// 4. Cache preview proxy returns image + nosniff header.
@@ -433,11 +457,25 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 	badDedupReq.Header.Set("Content-Type", bw.FormDataContentType())
 	badDedupReq.Header.Set("X-API-KEY", "key_sudo")
 	badDedupResp, err := adminApp.Test(badDedupReq)
-	if err != nil || badDedupResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 on invalid image upload, got %d err=%v", badDedupResp.StatusCode, err)
+	if err != nil {
+		t.Fatalf("invalid dedup upload request failed: %v", err)
+	}
+	if badDedupResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid image upload, got %d", badDedupResp.StatusCode)
 	}
 
-	// 6. Sync publish -> 409 already exists -> Patch -> Delete -> 409 deleted -> force_undelete succeeds.
+	// 5b. Invalid query parameter on DELETE /cache returns 400 (not 500).
+	badQueryReq := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/artworks/cache?source_url="+url1+"&clear_file_ids=notabool", nil)
+	badQueryReq.Header.Set("X-API-KEY", "key_sudo")
+	badQueryResp, err := adminApp.Test(badQueryReq)
+	if err != nil {
+		t.Fatalf("bad query request failed: %v", err)
+	}
+	if badQueryResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid clear_file_ids query param, got %d", badQueryResp.StatusCode)
+	}
+
+	// 6. Sync publish (auto_exclude_promo) -> 409 already exists -> Patch -> Reindex 503 -> Delete -> 409 deleted -> force_undelete succeeds.
 	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
 		"cache_id":           cacheID,
 		"auto_exclude_promo": true,
@@ -445,15 +483,36 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on publish, got %d: %v", resp.StatusCode, body)
 	}
-	artworkID := body["data"].(map[string]any)["artwork"].(map[string]any)["id"].(string)
+	pubData := body["data"].(map[string]any)
+	if int(pubData["selected_count"].(float64)) != 1 || int(pubData["total_count"].(float64)) != 2 {
+		t.Fatalf("expected auto_exclude_promo to select 1/2, got %v/%v", pubData["selected_count"], pubData["total_count"])
+	}
+	artworkID := pubData["artwork"].(map[string]any)["id"].(string)
+
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
+		"source_url": url1,
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 already_exists on duplicate publish, got %d: %v", resp.StatusCode, body)
+	}
 
 	resp, _ = doJSON(adminApp, http.MethodPatch, "/api/v1/admin/artworks/"+artworkID, "key_sudo", false, map[string]any{"title": "Updated"})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on patch, got %d", resp.StatusCode)
 	}
+	resp, _ = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/"+artworkID+"/reindex", "key_sudo", false, nil)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on reindex when search engine disabled, got %d", resp.StatusCode)
+	}
 	resp, _ = doJSON(adminApp, http.MethodDelete, "/api/v1/admin/artworks/"+artworkID, "key_sudo", false, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on delete, got %d", resp.StatusCode)
+	}
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
+		"source_url": url1,
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 deleted before force_undelete, got %d: %v", resp.StatusCode, body)
 	}
 	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
 		"source_url":     url1,
@@ -482,7 +541,7 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 		t.Fatalf("expected job succeeded, got %v", body)
 	}
 
-	// 8. Public read route is NOT rate-limit-bypassed by an API key header (2nd call hits 429).
+	// 8. Public read route AND legacy API-key route are NOT rate-limit-bypassed by arbitrary X-API-KEY headers.
 	for i := range 2 {
 		pubReq := httptest.NewRequest(http.MethodGet, "/api/v1/artwork/count", nil)
 		pubReq.Header.Set("X-API-KEY", "key_sudo")
@@ -494,6 +553,19 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 		_ = r.Body.Close()
 		if i == 1 && r.StatusCode != http.StatusTooManyRequests {
 			t.Fatalf("expected public route to still enforce rate limit (429) even with X-API-KEY, got %d", r.StatusCode)
+		}
+	}
+	for i := range 2 {
+		legacyReq := httptest.NewRequest(http.MethodGet, "/api/v1/artwork/fetch?url="+url1, nil)
+		legacyReq.Header.Set("X-API-KEY", "invalid_guess_key")
+		legacyReq.Header.Set("X-Forwarded-For", "198.51.100.8")
+		r, err := suite.restApp.MainApp().Test(legacyReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if i == 1 && r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected invalid X-API-KEY on legacy route to hit IP rate limit (429), got %d", r.StatusCode)
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/krau/ManyACG/internal/service"
 	"github.com/krau/ManyACG/internal/shared"
 	"github.com/krau/ManyACG/internal/shared/errs"
+	"github.com/krau/ManyACG/pkg/log"
 )
 
 type RequestSendArtworkInfoByTelegramBot struct {
@@ -93,8 +94,9 @@ func HandleSendtoChatByTelegramBot(ctx fiber.Ctx) error {
 		}
 		return err
 	}
-	sendTarget := shared.ArtworkLike(cached)
+	var sendTarget shared.ArtworkLike = data
 	selected := total
+	partial := false
 	if len(excluded) > 0 && total > 0 {
 		filtered, err := service.FilterCachedArtworkPictures(data, excluded)
 		if err != nil {
@@ -102,6 +104,17 @@ func HandleSendtoChatByTelegramBot(ctx fiber.Ctx) error {
 		}
 		sendTarget = filtered
 		selected = len(filtered.Pictures)
+		partial = selected < total
+	} else {
+		// If the artwork is already published and sent in full, use the canonical Artwork entity
+		// so caption links reference the real Artwork ID rather than the cache row PK.
+		existing, err := serv.GetArtworkByURL(ctx.RequestCtx(), cached.GetSourceURL())
+		if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
+			return err
+		}
+		if existing != nil {
+			sendTarget = existing
+		}
 	}
 	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
 		return err
@@ -110,6 +123,11 @@ func HandleSendtoChatByTelegramBot(ctx fiber.Ctx) error {
 	metas, err := pub.SendToChat(ctx.Context(), req.ChatID, sendTarget)
 	if err != nil {
 		return err
+	}
+	if !partial {
+		if err := serv.MergeCachedArtworkTelegramFileIDs(ctx.Context(), cached.GetSourceURL(), pub.BotID(), metas); err != nil {
+			log.Warn("failed to persist telegram file_ids after sendto", "url", cached.GetSourceURL(), "err", err)
+		}
 	}
 	return ctx.JSON(common.NewSuccess(&ResponseSendtoChat{
 		SourceURL:     cached.GetSourceURL(),

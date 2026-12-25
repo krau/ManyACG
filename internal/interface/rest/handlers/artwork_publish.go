@@ -12,7 +12,6 @@ import (
 	"io"
 	"math"
 	"mime"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -32,6 +31,7 @@ import (
 
 const (
 	maxDedupUploadBytes = 32 << 20
+	maxDedupImagePixels = 50_000_000
 	maxDedupLimit       = 100
 )
 
@@ -40,7 +40,13 @@ func resolveCachedSourceURL(ctx context.Context, serv *service.Service, store kv
 		return "", common.NewError(fiber.StatusBadRequest, "invalid cache_id")
 	}
 	resolved, err := kvstor.Get[string](ctx, store, fetchCacheKVKey(cacheID))
-	if err != nil || resolved == "" {
+	if err != nil {
+		if errors.Is(err, errs.ErrRecordNotFound) {
+			return "", common.NewError(fiber.StatusNotFound, "cache_id not found or expired")
+		}
+		return "", err
+	}
+	if resolved == "" {
 		return "", common.NewError(fiber.StatusNotFound, "cache_id not found or expired")
 	}
 	sourceURL := serv.FindSourceURL(resolved)
@@ -66,13 +72,13 @@ func resolveSourceURL(ctx context.Context, serv *service.Service, store kvstor.K
 	return sourceURL, nil
 }
 
-func validateMinScore(score float32) error {
+func validateMinScore(field string, score float32) error {
 	if score == 0 {
 		return nil
 	}
 	f := float64(score)
 	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 1 {
-		return common.NewError(fiber.StatusBadRequest, "min_score must be within (0, 1]")
+		return common.NewError(fiber.StatusBadRequest, field+" must be 0 (default) or within (0, 1]")
 	}
 	return nil
 }
@@ -112,19 +118,6 @@ func sanitizeDispositionFilename(name string) string {
 		return "picture"
 	}
 	return name
-}
-
-type cleanupReadCloser struct {
-	*os.File
-	cleanup func()
-}
-
-func (c *cleanupReadCloser) Close() error {
-	err := c.File.Close()
-	if c.cleanup != nil {
-		c.cleanup()
-	}
-	return err
 }
 
 // HandleGetCachedArtworkPicture streams a cached artwork picture (thumb/regular/original)
@@ -170,15 +163,8 @@ func HandleGetCachedArtworkPicture(ctx fiber.Ctx) error {
 		return err
 	}
 
-	path, cleanup, mimeStr, err := serv.GetCachedPicturePreviewFile(safeCtx, data.Pictures[idx], size)
+	reader, mimeStr, err := serv.GetCachedPicturePreviewFile(safeCtx, data.Pictures[idx], size)
 	if err != nil {
-		return err
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		if cleanup != nil {
-			cleanup()
-		}
 		return err
 	}
 
@@ -194,7 +180,7 @@ func HandleGetCachedArtworkPicture(ctx fiber.Ctx) error {
 	if disp := mime.FormatMediaType(dispositionType, map[string]string{"filename": safeName}); disp != "" {
 		ctx.Set(fiber.HeaderContentDisposition, disp)
 	}
-	return ctx.SendStream(&cleanupReadCloser{File: f, cleanup: cleanup})
+	return ctx.SendStream(reader)
 }
 
 type RequestDedupArtwork struct {
@@ -253,7 +239,7 @@ func HandleDedupArtwork(ctx fiber.Ctx) error {
 			}
 			minScore = float32(v)
 		}
-		if err := validateMinScore(minScore); err != nil {
+		if err := validateMinScore("min_score", minScore); err != nil {
 			return err
 		}
 		if minScore == 0 {
@@ -272,8 +258,12 @@ func HandleDedupArtwork(ctx fiber.Ctx) error {
 		if len(raw) > maxDedupUploadBytes {
 			return common.NewError(fiber.StatusRequestEntityTooLarge, "uploaded file exceeds 32 MiB limit")
 		}
-		if _, _, err := image.DecodeConfig(bytes.NewReader(raw)); err != nil {
+		imgCfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
 			return common.NewError(fiber.StatusBadRequest, "uploaded file is not a valid supported image")
+		}
+		if imgCfg.Width <= 0 || imgCfg.Height <= 0 || uint64(imgCfg.Width)*uint64(imgCfg.Height) > maxDedupImagePixels {
+			return common.NewError(fiber.StatusBadRequest, "uploaded image dimensions exceed maximum allowed pixel count")
 		}
 
 		if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
@@ -326,7 +316,7 @@ func HandleDedupArtwork(ctx fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	if err := validateMinScore(req.MinScore); err != nil {
+	if err := validateMinScore("min_score", req.MinScore); err != nil {
 		return err
 	}
 	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
@@ -428,7 +418,7 @@ func HandlePublishArtwork(ctx fiber.Ctx) error {
 	if err != nil {
 		return common.NewError(fiber.StatusBadRequest, err.Error())
 	}
-	if err := validateMinScore(req.DedupMinScore); err != nil {
+	if err := validateMinScore("dedup_min_score", req.DedupMinScore); err != nil {
 		return err
 	}
 	if len(req.IncludePictures) > 0 && len(req.ExcludePictures) > 0 {

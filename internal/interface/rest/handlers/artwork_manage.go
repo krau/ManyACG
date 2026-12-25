@@ -181,6 +181,9 @@ func HandleReindexArtwork(ctx fiber.Ctx) error {
 		return err
 	}
 	serv := common.MustGetState[*service.Service](ctx, common.StateKeyService)
+	if !serv.SearchIndexerAvailable() {
+		return common.NewError(fiber.StatusServiceUnavailable, "search engine is not enabled")
+	}
 	if _, err := serv.GetArtworkByID(ctx.RequestCtx(), id); err != nil {
 		return err
 	}
@@ -249,7 +252,7 @@ func HandleRefreshArtworkCache(ctx fiber.Ctx) error {
 		}
 	} else {
 		if err := ctx.Bind().Query(req); err != nil {
-			return err
+			return common.NewError(fiber.StatusBadRequest, "invalid query parameters")
 		}
 	}
 	sourceURL, err := resolveSourceURL(ctx.RequestCtx(), serv, store, req.SourceURL, req.CacheID)

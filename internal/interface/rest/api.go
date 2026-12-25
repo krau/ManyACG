@@ -62,27 +62,15 @@ func WithPublishJobManager(mgr *service.PublishJobManager) RestAppOption {
 
 const (
 	pictureFileRoutePrefix = "/api/v1/picture/file/"
-	adminRoutePrefix       = "/api/v1/admin/"
-	legacyFetchRoute       = "/api/v1/artwork/fetch"
-	legacySendInfoRoute    = "/api/v1/bot/send_artwork_info"
 	ssrBypassHeader        = "X-SSR-Bypass"
 	adminMaxBodyLimit      = 35 << 20 // 35 MiB to accommodate 32 MiB multipart dedup uploads
 )
-
-func isAPIKeyProtectedPath(p string) bool {
-	return strings.HasPrefix(p, adminRoutePrefix) || p == legacyFetchRoute || p == legacySendInfoRoute
-}
 
 func shouldBypassLimiter(c fiber.Ctx, bypassToken string) bool {
 	if bypassToken != "" {
 		if got := c.Get(ssrBypassHeader); got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(bypassToken)) == 1 {
 			return true
 		}
-	}
-	// Only skip the public IP rate limiter on API-key-protected routes when a key is supplied;
-	// RequireAPIKey enforces authentication and quota without querying DB on public routes.
-	if isAPIKeyProtectedPath(c.Path()) && common.ExtractAPIKey(c) != "" {
-		return true
 	}
 	if c.Get(fiber.HeaderXForwardedFor) == "" {
 		if ip := c.RequestCtx().RemoteIP(); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
@@ -99,6 +87,7 @@ func newBaseFiberApp(
 	tgbot common.TelegramBot,
 	publishJobs *service.PublishJobManager,
 	enablePublicMiddleware bool,
+	allowAdminBodyLimit bool,
 ) *fiber.App {
 	errHandler := func(c fiber.Ctx, err error) error {
 		c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
@@ -133,10 +122,7 @@ func newBaseFiberApp(
 		ProxyHeader:        fiber.HeaderXForwardedFor,
 		EnableIPValidation: true,
 	}
-	if !enablePublicMiddleware {
-		fiberCfg.BodyLimit = adminMaxBodyLimit
-	} else {
-		// Allow multipart dedup uploads when admin routes are mounted on the main server too.
+	if allowAdminBodyLimit {
 		fiberCfg.BodyLimit = adminMaxBodyLimit
 	}
 
@@ -212,14 +198,14 @@ func New(cfg runtimecfg.RestConfig, app runtimecfg.AppConfig, serv *service.Serv
 	hasTelegramBot := restApp.tgbot != nil
 
 	if cfg.Enable {
-		restApp.fiberApp = newBaseFiberApp(cfg, serv, store, restApp.tgbot, restApp.publishJobs, true)
+		restApp.fiberApp = newBaseFiberApp(cfg, serv, store, restApp.tgbot, restApp.publishJobs, true, !separateAdmin)
 		root := restApp.fiberApp.Group("/api/v1")
 		// When admin_addr is unset (or matches main addr), mount /api/v1/admin on the main server.
 		handlers.Register(root, cfg, app, hasTelegramBot, !separateAdmin)
 	}
 
 	if separateAdmin {
-		restApp.adminApp = newBaseFiberApp(cfg, serv, store, restApp.tgbot, restApp.publishJobs, false)
+		restApp.adminApp = newBaseFiberApp(cfg, serv, store, restApp.tgbot, restApp.publishJobs, false, true)
 		adminRoot := restApp.adminApp.Group("/api/v1/admin")
 		handlers.RegisterAdmin(adminRoot, cfg, hasTelegramBot)
 	}
