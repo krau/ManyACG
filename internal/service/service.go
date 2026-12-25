@@ -34,6 +34,10 @@ type Service struct {
 	storCfg               runtimecfg.StorageConfig
 	imseek                imseek.Engine
 
+	channelPublisherMu sync.RWMutex
+	channelPublisher   ChannelPublisher
+	publishSem         chan struct{}
+
 	indexRepairMu       sync.Mutex
 	indexRepairProgress ArtworkIndexProgress
 }
@@ -72,6 +76,12 @@ func WithArtworkFetcher(fetcher source.ArtworkFetcher) Option {
 	return func(s *Service) { s.fetcher = fetcher }
 }
 
+const defaultMaxConcurrentPublishes = 3
+
+func WithChannelPublisher(pub ChannelPublisher) Option {
+	return func(s *Service) { s.channelPublisher = pub }
+}
+
 func WithDownloader(downloader httpclient.Fetcher) Option {
 	return func(s *Service) { s.downloader = downloader }
 }
@@ -86,17 +96,35 @@ func NewService(
 	opts ...Option,
 ) *Service {
 	s := &Service{
-		repos:    repos,
-		tagger:   tagger,
-		searcher: searcher,
-		storages: storageMap,
-		namers:   namers,
-		storCfg:  storCfg,
+		repos:      repos,
+		tagger:     tagger,
+		searcher:   searcher,
+		storages:   storageMap,
+		namers:     namers,
+		storCfg:    storCfg,
+		publishSem: make(chan struct{}, defaultMaxConcurrentPublishes),
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
 	return s
+}
+
+func (s *Service) SetChannelPublisher(pub ChannelPublisher) {
+	s.channelPublisherMu.Lock()
+	defer s.channelPublisherMu.Unlock()
+	s.channelPublisher = pub
+}
+
+func (s *Service) ChannelPublisher() ChannelPublisher {
+	s.channelPublisherMu.RLock()
+	defer s.channelPublisherMu.RUnlock()
+	return s.channelPublisher
+}
+
+func (s *Service) ChannelPublisherAvailable() bool {
+	pub := s.ChannelPublisher()
+	return pub != nil && pub.Available()
 }
 
 // Imseek returns the feature search engine (may be nil or disabled).

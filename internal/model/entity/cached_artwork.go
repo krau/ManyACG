@@ -25,8 +25,9 @@ type CachedArtworkData struct {
 	UgoiraMetas []*CachedUgoiraMeta `json:"ugoira_metas,omitempty"`
 	Videos      []*CachedVideo      `json:"videos,omitempty"`
 
-	Version int  `json:"version"` // for future schema changes
-	R18     bool `json:"r18"`
+	Version                   int    `json:"version"` // for future schema changes
+	R18                       bool   `json:"r18"`
+	ChannelPublishFingerprint string `json:"channel_publish_fingerprint,omitempty"`
 }
 
 // FirstMedia implements [shared.ArtworkLike].

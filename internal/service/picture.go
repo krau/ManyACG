@@ -47,7 +47,10 @@ func (s *Service) DeletePictureByID(ctx context.Context, id ouid.OUID) error {
 	}
 	err = s.repos.Transaction(ctx, func(repos repo.Repositories) error {
 		if len(artwork.Pictures) == 1 {
-			return repos.Artwork().DeleteArtworkByID(ctx, artwork.ID)
+			if err := repos.Artwork().DeleteArtworkByID(ctx, artwork.ID); err != nil {
+				return err
+			}
+			return resetCachedArtworkOnDeleteTx(ctx, repos, artwork.SourceURL)
 		}
 		if err := repos.Picture().DeletePictureByID(ctx, id); err != nil {
 			return oops.Wrapf(err, "failed to delete picture by id %s", id.String())

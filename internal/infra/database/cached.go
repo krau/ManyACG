@@ -5,6 +5,7 @@ import (
 
 	"github.com/krau/ManyACG/internal/model/entity"
 	"github.com/krau/ManyACG/internal/shared"
+	"github.com/krau/ManyACG/internal/shared/errs"
 	"github.com/unvgo/ouid"
 	"gorm.io/gorm"
 )
@@ -26,8 +27,46 @@ func (d *DB) GetCachedArtworkByURL(ctx context.Context, sourceUrl string) (*enti
 	return &res, nil
 }
 
+func (d *DB) TryMarkPosting(ctx context.Context, sourceUrl string) (bool, error) {
+	return d.TryMarkPostingFrom(ctx, sourceUrl, shared.ArtworkStatusCached)
+}
+
+func (d *DB) TryMarkPostingFrom(ctx context.Context, sourceUrl string, from shared.ArtworkStatus) (bool, error) {
+	res := d.db.WithContext(ctx).Model(&entity.CachedArtwork{}).
+		Where("source_url = ? AND status = ?", sourceUrl, from).
+		Update("status", shared.ArtworkStatusPosting)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
+func (d *DB) RollbackPosting(ctx context.Context, sourceUrl string) error {
+	return d.db.WithContext(ctx).Model(&entity.CachedArtwork{}).
+		Where("source_url = ? AND status = ?", sourceUrl, shared.ArtworkStatusPosting).
+		Update("status", shared.ArtworkStatusCached).Error
+}
+
 func (d *DB) UpdateCachedArtworkStatusByURL(ctx context.Context, sourceUrl string, status shared.ArtworkStatus) error {
 	return d.db.WithContext(ctx).Model(&entity.CachedArtwork{}).Where("source_url = ?", sourceUrl).Update("status", status).Error
+}
+
+func (d *DB) DeleteCachedArtworkIfNotPosting(ctx context.Context, sourceUrl string) error {
+	res := d.db.WithContext(ctx).Where("source_url = ? AND status <> ?", sourceUrl, shared.ArtworkStatusPosting).Delete(&entity.CachedArtwork{})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected > 0 {
+		return nil
+	}
+	existing, err := d.GetCachedArtworkByURL(ctx, sourceUrl)
+	if err != nil {
+		return err
+	}
+	if existing.Status == shared.ArtworkStatusPosting {
+		return errs.ErrArtworkPosting
+	}
+	return gorm.ErrRecordNotFound
 }
 
 func (d *DB) DeleteCachedArtworkByURL(ctx context.Context, sourceUrl string) error {

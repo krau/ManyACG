@@ -9,12 +9,17 @@ import (
 )
 
 var (
-	ErrRecordNotFound         = gorm.ErrRecordNotFound
-	ErrTagNotFound            = errors.New("tag not found")
-	ErrArtworkAlreadyExist    = errors.New("artwork already exists")
-	ErrArtworkDeleted         = errors.New("artwork has been deleted")
-	ErrAliasAlreadyUsed       = errors.New("alias already used")
-	ErrSearchEngineNotEnabled = search.ErrNotEnabled
-	ErrTaggingNotEnabled      = tagging.ErrNotEnabled
-	ErrUnsupportedSource      = errors.New("no supported source found")
+	ErrRecordNotFound          = gorm.ErrRecordNotFound
+	ErrTagNotFound             = errors.New("tag not found")
+	ErrArtworkAlreadyExist     = errors.New("artwork already exists")
+	ErrArtworkDeleted          = errors.New("artwork has been deleted")
+	ErrArtworkPosting          = errors.New("artwork is currently being published")
+	ErrArtworkDuplicate        = errors.New("duplicate picture detected")
+	ErrChannelUnavailable      = errors.New("telegram channel publisher is not available")
+	ErrArtworkNotInChannel     = errors.New("artwork has not been posted to channel")
+	ErrInvalidPictureSelection = errors.New("invalid picture selection")
+	ErrAliasAlreadyUsed        = errors.New("alias already used")
+	ErrSearchEngineNotEnabled  = search.ErrNotEnabled
+	ErrTaggingNotEnabled       = tagging.ErrNotEnabled
+	ErrUnsupportedSource       = errors.New("no supported source found")
 )

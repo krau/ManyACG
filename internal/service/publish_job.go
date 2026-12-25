@@ -1,0 +1,343 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/krau/ManyACG/internal/infra/kvstor"
+	"github.com/krau/ManyACG/internal/shared/errs"
+	"github.com/krau/ManyACG/pkg/log"
+	"github.com/samber/oops"
+	"github.com/unvgo/ouid"
+)
+
+type PublishJobStatus string
+
+const (
+	PublishJobStatusPending   PublishJobStatus = "pending"
+	PublishJobStatusRunning   PublishJobStatus = "running"
+	PublishJobStatusSucceeded PublishJobStatus = "succeeded"
+	PublishJobStatusFailed    PublishJobStatus = "failed"
+)
+
+const (
+	publishJobKeyPrefix = "publish:job:"
+	publishJobTTL       = 24 * time.Hour
+	publishJobTimeout   = 10 * time.Minute
+)
+
+type PublishJob struct {
+	ID                string               `json:"job_id" msgpack:"job_id"`
+	SourceURL         string               `json:"source_url" msgpack:"source_url"`
+	Status            PublishJobStatus     `json:"status" msgpack:"status"`
+	Stage             PublishStage         `json:"stage,omitempty" msgpack:"stage,omitempty"`
+	StageDetail       string               `json:"stage_detail,omitempty" msgpack:"stage_detail,omitempty"`
+	CreatedAt         time.Time            `json:"created_at" msgpack:"created_at"`
+	UpdatedAt         time.Time            `json:"updated_at" msgpack:"updated_at"`
+	CompletedAt       *time.Time           `json:"completed_at,omitempty" msgpack:"completed_at,omitempty"`
+	ArtworkID         string               `json:"artwork_id,omitempty" msgpack:"artwork_id,omitempty"`
+	ExistingArtworkID string               `json:"existing_artwork_id,omitempty" msgpack:"existing_artwork_id,omitempty"`
+	DeletedAt         *time.Time           `json:"deleted_at,omitempty" msgpack:"deleted_at,omitempty"`
+	SelectedCount     int                  `json:"selected_count,omitempty" msgpack:"selected_count,omitempty"`
+	TotalCount        int                  `json:"total_count,omitempty" msgpack:"total_count,omitempty"`
+	ExcludedIndexes   []int                `json:"excluded_indexes,omitempty" msgpack:"excluded_indexes,omitempty"`
+	PredictedTags     []string             `json:"predicted_tags,omitempty" msgpack:"predicted_tags,omitempty"`
+	ChannelPosted     bool                 `json:"channel_posted,omitempty" msgpack:"channel_posted,omitempty"`
+	ChannelMessages   []PublishedMediaMeta `json:"channel_messages,omitempty" msgpack:"channel_messages,omitempty"`
+	SimilarPictures   []SimilarPictureHit  `json:"similar_pictures,omitempty" msgpack:"similar_pictures,omitempty"`
+	Warnings          []string             `json:"warnings,omitempty" msgpack:"warnings,omitempty"`
+	Error             string               `json:"error,omitempty" msgpack:"error,omitempty"`
+	ErrorCode         string               `json:"error_code,omitempty" msgpack:"error_code,omitempty"`
+}
+
+type PublishJobManager struct {
+	serv   *Service
+	store  kvstor.KVStore
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu       sync.Mutex
+	closed   bool
+	inFlight map[string]string // normalized sourceURL -> live jobID owned by this process
+	wg       sync.WaitGroup
+}
+
+func NewPublishJobManager(serv *Service, store kvstor.KVStore) *PublishJobManager {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &PublishJobManager{
+		serv:     serv,
+		store:    store,
+		ctx:      ctx,
+		cancel:   cancel,
+		inFlight: make(map[string]string),
+	}
+}
+
+func publishJobKey(jobID string) string {
+	return publishJobKeyPrefix + jobID
+}
+
+// InFlightJob returns the currently live in-flight job for the normalized URL, if any.
+func (m *PublishJobManager) InFlightJob(ctx context.Context, rawURL string) (*PublishJob, bool) {
+	if m == nil || m.serv == nil {
+		return nil, false
+	}
+	sourceURL := m.serv.FindSourceURL(rawURL)
+	if sourceURL == "" {
+		return nil, false
+	}
+	m.mu.Lock()
+	jobID, ok := m.inFlight[sourceURL]
+	m.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	job, err := m.Get(ctx, jobID)
+	if err != nil {
+		return nil, false
+	}
+	return job, true
+}
+
+// Submit queues an asynchronous publish job. If this process already owns a live in-flight
+// job for the same normalized URL, it returns that existing job with deduplicated=true.
+func (m *PublishJobManager) Submit(ctx context.Context, req PublishArtworkRequest) (*PublishJob, bool, error) {
+	if m == nil || m.store == nil || m.serv == nil {
+		return nil, false, oops.New("publish job manager is not initialized")
+	}
+	sourceURL := m.serv.FindSourceURL(req.SourceURL)
+	if sourceURL == "" {
+		return nil, false, errs.ErrUnsupportedSource
+	}
+	req.SourceURL = sourceURL
+
+	now := time.Now().UTC()
+	newJob := &PublishJob{
+		ID:        ouid.New().Hex(),
+		SourceURL: sourceURL,
+		Status:    PublishJobStatusPending,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, false, oops.New("publish job manager is shutting down")
+	}
+	if existingID, ok := m.inFlight[sourceURL]; ok {
+		m.mu.Unlock()
+		existing, err := m.Get(ctx, existingID)
+		if err != nil {
+			return nil, false, oops.Wrapf(err, "load in-flight publish job %s", existingID)
+		}
+		return existing, true, nil
+	}
+	// Reserve ownership before releasing mutex so KV I/O never runs under the global lock.
+	m.inFlight[sourceURL] = newJob.ID
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	if err := m.store.Set(ctx, publishJobKey(newJob.ID), *newJob, publishJobTTL); err != nil {
+		m.clearInFlight(sourceURL, newJob.ID)
+		m.wg.Done()
+		return nil, false, oops.Wrapf(err, "save publish job")
+	}
+
+	go m.runJob(newJob, sourceURL, req)
+	return newJob, false, nil
+}
+
+func (m *PublishJobManager) Get(ctx context.Context, jobID string) (*PublishJob, error) {
+	if m == nil || m.store == nil {
+		return nil, oops.New("publish job manager is not initialized")
+	}
+	if err := ouid.Validate(jobID); err != nil {
+		return nil, errs.ErrRecordNotFound
+	}
+	job, err := kvstor.Get[PublishJob](ctx, m.store, publishJobKey(jobID))
+	if err != nil {
+		return nil, err
+	}
+	return &job, nil
+}
+
+// Wait blocks until all currently running async publish jobs finish or timeout expires,
+// without cancelling them.
+func (m *PublishJobManager) Wait(timeout time.Duration) {
+	if m == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		log.Warn("publish jobs did not finish before timeout", "timeout", timeout)
+	}
+}
+
+// Shutdown rejects new submissions, cancels in-flight async jobs, and waits up to timeout
+// for them to roll back and persist terminal state.
+func (m *PublishJobManager) Shutdown(timeout time.Duration) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.Wait(timeout)
+}
+
+func (m *PublishJobManager) saveJob(job *PublishJob) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	job.UpdatedAt = time.Now().UTC()
+	if err := m.store.Set(ctx, publishJobKey(job.ID), *job, publishJobTTL); err != nil {
+		log.Warn("failed to persist publish job state", "job_id", job.ID, "err", err)
+	}
+}
+
+func (m *PublishJobManager) clearInFlight(sourceURL, jobID string) {
+	m.mu.Lock()
+	if m.inFlight[sourceURL] == jobID {
+		delete(m.inFlight, sourceURL)
+	}
+	m.mu.Unlock()
+}
+
+func (m *PublishJobManager) runJob(initial *PublishJob, sourceURL string, req PublishArtworkRequest) {
+	defer m.wg.Done()
+	defer m.clearInFlight(sourceURL, initial.ID)
+
+	job := *initial
+	job.Status = PublishJobStatusRunning
+	m.saveJob(&job)
+
+	var jobMu sync.Mutex
+	origHooks := req.Hooks
+	req.Hooks = &PublishHooks{
+		OnStage: func(stage PublishStage, detail string) {
+			if origHooks != nil && origHooks.OnStage != nil {
+				origHooks.OnStage(stage, detail)
+			}
+			jobMu.Lock()
+			job.Stage = stage
+			job.StageDetail = detail
+			cp := job
+			jobMu.Unlock()
+			m.saveJob(&cp)
+		},
+	}
+
+	runCtx, cancel := context.WithTimeout(m.ctx, publishJobTimeout)
+	defer cancel()
+
+	res, err := m.serv.PublishArtwork(runCtx, req)
+
+	finishedAt := time.Now().UTC()
+	jobMu.Lock()
+	job.CompletedAt = &finishedAt
+	if res != nil {
+		if res.SourceURL != "" {
+			job.SourceURL = res.SourceURL
+		}
+		if res.Artwork != nil {
+			job.ArtworkID = res.Artwork.ID.Hex()
+		}
+		job.SelectedCount = res.SelectedCount
+		job.TotalCount = res.TotalCount
+		job.ExcludedIndexes = res.ExcludedIndexes
+		job.PredictedTags = res.PredictedTags
+		job.ChannelPosted = res.ChannelPosted
+		job.ChannelMessages = res.ChannelMessages
+		job.SimilarPictures = res.SimilarPictures
+		job.Warnings = res.Warnings
+	}
+	if err != nil {
+		job.Status = PublishJobStatusFailed
+		job.ErrorCode = classifyPublishError(err)
+		job.Error = safePublishJobError(err, job.ErrorCode)
+		if job.ErrorCode == "publish_failed" {
+			log.Error("async publish job failed", "job_id", job.ID, "url", sourceURL, "err", err)
+		}
+		if ae, ok := errors.AsType[*AlreadyExistsError](err); ok && ae.Artwork != nil {
+			job.ExistingArtworkID = ae.Artwork.ID.Hex()
+		}
+		if de, ok := errors.AsType[*DeletedArtworkError](err); ok && de.Record != nil {
+			t := de.Record.DeletedAt
+			job.DeletedAt = &t
+		}
+		if dup, ok := errors.AsType[*DuplicateRejectError](err); ok {
+			job.SimilarPictures = dup.Hits
+		}
+	} else {
+		job.Status = PublishJobStatusSucceeded
+	}
+	cp := job
+	jobMu.Unlock()
+	m.saveJob(&cp)
+}
+
+func classifyPublishError(err error) string {
+	switch {
+	case errors.Is(err, errs.ErrArtworkAlreadyExist):
+		return "already_exists"
+	case errors.Is(err, errs.ErrArtworkPosting):
+		return "already_posting"
+	case errors.Is(err, errs.ErrArtworkDeleted):
+		return "deleted"
+	case errors.Is(err, errs.ErrArtworkDuplicate):
+		return "duplicate_rejected"
+	case errors.Is(err, errs.ErrChannelUnavailable):
+		return "channel_unavailable"
+	case errors.Is(err, errs.ErrInvalidPictureSelection):
+		return "invalid_picture_selection"
+	case errors.Is(err, errs.ErrUnsupportedSource):
+		return "unsupported_source"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "publish_failed"
+	}
+}
+
+func safePublishJobError(err error, code string) string {
+	switch code {
+	case "already_exists":
+		return "artwork already exists"
+	case "already_posting":
+		return "artwork is currently being published"
+	case "deleted":
+		return "artwork has been deleted"
+	case "duplicate_rejected":
+		return err.Error()
+	case "channel_unavailable":
+		return "telegram channel publisher is not available"
+	case "invalid_picture_selection", "unsupported_source":
+		return err.Error()
+	case "canceled":
+		return "publish job was canceled"
+	case "timeout":
+		return "publish job timed out"
+	default:
+		return "internal server error"
+	}
+}

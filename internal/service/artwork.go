@@ -30,10 +30,15 @@ func (s *Service) CreateArtwork(ctx context.Context, cmd *command.ArtworkCreatio
 	if awExist != nil {
 		return nil, errs.ErrArtworkAlreadyExist
 	}
-	if s.repos.DeletedRecord().CheckDeletedByURL(ctx, cmd.SourceURL) {
+	if !cmd.ForceUndelete && s.repos.DeletedRecord().CheckDeletedByURL(ctx, cmd.SourceURL) {
 		return nil, errs.ErrArtworkDeleted
 	}
 	err = s.repos.Transaction(ctx, func(repos repo.Repositories) error {
+		if cmd.ForceUndelete {
+			if err := repos.DeletedRecord().DeleteDeletedByURL(ctx, cmd.SourceURL); err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
+				return err
+			}
+		}
 		// 创建 artist
 		atsEnt, err := repos.Artist().GetArtistByUID(ctx, cmd.Artist.UID, cmd.SourceType)
 		if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
@@ -240,7 +245,10 @@ func (s *Service) DeleteArtworkByURL(ctx context.Context, sourceURL string) erro
 		if err != nil {
 			return err
 		}
-		return repos.Artwork().DeleteArtworkByID(ctx, awEnt.ID)
+		if err := repos.Artwork().DeleteArtworkByID(ctx, awEnt.ID); err != nil {
+			return err
+		}
+		return resetCachedArtworkOnDeleteTx(ctx, repos, sourceURL)
 	})
 }
 
@@ -260,7 +268,10 @@ func (s *Service) DeleteArtworkByID(ctx context.Context, id ouid.OUID) error {
 		if err != nil {
 			return err
 		}
-		return repos.Artwork().DeleteArtworkByID(ctx, id)
+		if err := repos.Artwork().DeleteArtworkByID(ctx, id); err != nil {
+			return err
+		}
+		return resetCachedArtworkOnDeleteTx(ctx, repos, awEnt.SourceURL)
 	})
 }
 

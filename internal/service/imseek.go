@@ -23,9 +23,25 @@ type PictureSearchHit struct {
 	Source string
 }
 
-const dedupMinScore float32 = 0.65
+const DefaultDedupMinScore float32 = 0.65
+
+const dedupMinScore float32 = DefaultDedupMinScore
 
 func (s *Service) SearchPicturesByImage(ctx context.Context, imageBytes []byte, phashDistance, limit int) ([]PictureSearchHit, error) {
+	return s.SearchPicturesByImageWithMinScore(ctx, imageBytes, phashDistance, limit, 0)
+}
+
+func (s *Service) SearchPicturesByImageWithMinScore(ctx context.Context, imageBytes []byte, phashDistance, limit int, minScore float32) ([]PictureSearchHit, error) {
+	return s.searchPicturesByImageOrPhash(ctx, imageBytes, "", phashDistance, limit, minScore, false)
+}
+
+// SearchPicturesByPhashOrImage uses imseek (requiring imageBytes) when enabled, and falls back
+// to phash (reusing precomputedPhash when provided) while propagating DB errors.
+func (s *Service) SearchPicturesByPhashOrImage(ctx context.Context, imageBytes []byte, precomputedPhash string, phashDistance, limit int, minScore float32) ([]PictureSearchHit, error) {
+	return s.searchPicturesByImageOrPhash(ctx, imageBytes, precomputedPhash, phashDistance, limit, minScore, true)
+}
+
+func (s *Service) searchPicturesByImageOrPhash(ctx context.Context, imageBytes []byte, precomputedPhash string, phashDistance, limit int, minScore float32, propagatePhashErr bool) ([]PictureSearchHit, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -35,8 +51,8 @@ func (s *Service) SearchPicturesByImage(ctx context.Context, imageBytes []byte, 
 
 	// Use visual embedding search (pgvector HNSW) when enabled; only fall back to
 	// full-table phash scan when imseek is disabled or returns an error.
-	if s.imseek != nil && s.imseek.Enabled() {
-		hits, err := s.imseek.Search(ctx, imageBytes, imseek.SearchOpts{Count: limit})
+	if s.imseek != nil && s.imseek.Enabled() && len(imageBytes) > 0 {
+		hits, err := s.imseek.Search(ctx, imageBytes, imseek.SearchOpts{Count: limit, MinScore: minScore})
 		if err == nil {
 			byID := make(map[string]*PictureSearchHit, len(hits))
 			for _, h := range hits {
@@ -71,8 +87,18 @@ func (s *Service) SearchPicturesByImage(ctx context.Context, imageBytes []byte, 
 		log.Warn("imseek feature search failed, falling back to phash", "err", err)
 	}
 
-	hash, err := getPhashFromBytes(imageBytes)
-	if err != nil || hash == "" {
+	hash := precomputedPhash
+	if hash == "" && len(imageBytes) > 0 {
+		var err error
+		hash, err = getPhashFromBytes(imageBytes)
+		if err != nil {
+			if propagatePhashErr {
+				return nil, oops.Wrapf(err, "compute phash")
+			}
+			return nil, nil
+		}
+	}
+	if hash == "" {
 		return nil, nil
 	}
 	pics, err := s.QueryPicturesByPhash(ctx, query.PicturesPhash{
@@ -82,6 +108,9 @@ func (s *Service) SearchPicturesByImage(ctx context.Context, imageBytes []byte, 
 	})
 	if err != nil {
 		log.Warn("phash search failed", "err", err)
+		if propagatePhashErr {
+			return nil, oops.Wrapf(err, "phash search failed")
+		}
 		return nil, nil
 	}
 	out := make([]PictureSearchHit, 0, len(pics))
