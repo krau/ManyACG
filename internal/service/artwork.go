@@ -30,10 +30,15 @@ func (s *Service) CreateArtwork(ctx context.Context, cmd *command.ArtworkCreatio
 	if awExist != nil {
 		return nil, errs.ErrArtworkAlreadyExist
 	}
-	if s.repos.DeletedRecord().CheckDeletedByURL(ctx, cmd.SourceURL) {
+	if !cmd.ForceUndelete && s.repos.DeletedRecord().CheckDeletedByURL(ctx, cmd.SourceURL) {
 		return nil, errs.ErrArtworkDeleted
 	}
 	err = s.repos.Transaction(ctx, func(repos repo.Repositories) error {
+		if cmd.ForceUndelete {
+			if err := repos.DeletedRecord().DeleteDeletedByURL(ctx, cmd.SourceURL); err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
+				return err
+			}
+		}
 		// 创建 artist
 		atsEnt, err := repos.Artist().GetArtistByUID(ctx, cmd.Artist.UID, cmd.SourceType)
 		if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
@@ -183,44 +188,48 @@ func (s *Service) UpdateArtworkR18ByID(ctx context.Context, id ouid.OUID, r18 bo
 	return s.repos.Artwork().UpdateArtworkByMap(ctx, id, map[string]any{"r18": r18})
 }
 
+func updateArtworkTagsTx(ctx context.Context, repos repo.Repositories, artworkID ouid.OUID, tags []string) error {
+	uniTags := slice.Unique(tags)
+	tagEnts := make([]*entity.Tag, 0, len(uniTags))
+	for _, tag := range uniTags {
+		tagEnt, err := repos.Tag().GetTagByNameWithAlias(ctx, tag)
+		if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
+			return err
+		}
+		if tagEnt != nil {
+			tagEnts = append(tagEnts, tagEnt)
+			continue
+		}
+		tagEnt = &entity.Tag{
+			Name: tag,
+		}
+		res, err := repos.Tag().CreateTag(ctx, tagEnt)
+		if err != nil {
+			return err
+		}
+		tagEnts = append(tagEnts, res)
+	}
+	slices.SortFunc(tagEnts, func(i, j *entity.Tag) int {
+		iIsChinese := validator.ContainChinese(i.Name)
+		jIsChinese := validator.ContainChinese(j.Name)
+		if iIsChinese && !jIsChinese {
+			return 1
+		}
+		if !iIsChinese && jIsChinese {
+			return -1
+		}
+		return 0
+	})
+	return repos.Artwork().UpdateArtworkTags(ctx, artworkID, tagEnts)
+}
+
 func (s *Service) UpdateArtworkTagsByURL(ctx context.Context, sourceURL string, tags []string) error {
 	awEnt, err := s.repos.Artwork().GetArtworkByURL(ctx, sourceURL)
 	if err != nil {
 		return err
 	}
-	uniTags := slice.Unique(tags)
 	return s.repos.Transaction(ctx, func(repos repo.Repositories) error {
-		tagEnts := make([]*entity.Tag, 0, len(uniTags))
-		for _, tag := range uniTags {
-			tagEnt, err := repos.Tag().GetTagByNameWithAlias(ctx, tag)
-			if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
-				return err
-			}
-			if tagEnt != nil {
-				tagEnts = append(tagEnts, tagEnt)
-				continue
-			}
-			tagEnt = &entity.Tag{
-				Name: tag,
-			}
-			res, err := repos.Tag().CreateTag(ctx, tagEnt)
-			if err != nil {
-				return err
-			}
-			tagEnts = append(tagEnts, res)
-		}
-		slices.SortFunc(tagEnts, func(i, j *entity.Tag) int {
-			iIsChinese := validator.ContainChinese(i.Name)
-			jIsChinese := validator.ContainChinese(j.Name)
-			if iIsChinese && !jIsChinese {
-				return 1
-			}
-			if !iIsChinese && jIsChinese {
-				return -1
-			}
-			return 0
-		})
-		return repos.Artwork().UpdateArtworkTags(ctx, awEnt.ID, tagEnts)
+		return updateArtworkTagsTx(ctx, repos, awEnt.ID, tags)
 	})
 }
 
@@ -240,7 +249,10 @@ func (s *Service) DeleteArtworkByURL(ctx context.Context, sourceURL string) erro
 		if err != nil {
 			return err
 		}
-		return repos.Artwork().DeleteArtworkByID(ctx, awEnt.ID)
+		if err := repos.Artwork().DeleteArtworkByID(ctx, awEnt.ID); err != nil {
+			return err
+		}
+		return resetCachedArtworkOnDeleteTx(ctx, repos, sourceURL)
 	})
 }
 
@@ -260,7 +272,10 @@ func (s *Service) DeleteArtworkByID(ctx context.Context, id ouid.OUID) error {
 		if err != nil {
 			return err
 		}
-		return repos.Artwork().DeleteArtworkByID(ctx, id)
+		if err := repos.Artwork().DeleteArtworkByID(ctx, id); err != nil {
+			return err
+		}
+		return resetCachedArtworkOnDeleteTx(ctx, repos, awEnt.SourceURL)
 	})
 }
 

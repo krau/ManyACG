@@ -11,7 +11,8 @@ const (
 	StateKeyKVStore     = "kv_store"
 	StateKeyConfig      = "cfg"
 	StateKeyLogger      = "logger"
-	StateKeyTelegramBot = "telegrambot" // DO NOT USE MustGetState to get this value!
+	StateKeyTelegramBot = "telegrambot"  // DO NOT USE MustGetState to get this value!
+	StateKeyPublishJobs = "publish_jobs" // DO NOT USE MustGetState to get this value!
 )
 
 type TelegramBot interface {

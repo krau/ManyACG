@@ -27,20 +27,18 @@ func StartVisionWorker(ctx context.Context, cfg runtimecfg.VisionConfig, serv *s
 
 	workers := max(1, cfg.Workers)
 	var wait sync.WaitGroup
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wait.Add(1)
 		go func(workerID int) {
 			defer wait.Done()
 			runVisionWorker(ctx, cfg, serv, queue, workerID)
 		}(i)
 	}
-	wait.Add(1)
-	go func() {
-		defer wait.Done()
+	wait.Go(func() {
 		if err := scanVisionPictures(ctx, cfg, serv); err != nil && ctx.Err() == nil {
 			log.Error("startup object detection backfill failed", "err", err)
 		}
-	}()
+	})
 
 	<-ctx.Done()
 	queue.Close()

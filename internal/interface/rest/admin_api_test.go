@@ -1,0 +1,571 @@
+package rest_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/krau/ManyACG/internal/infra/config/runtimecfg"
+	"github.com/krau/ManyACG/internal/infra/database"
+	"github.com/krau/ManyACG/internal/infra/kvstor"
+	"github.com/krau/ManyACG/internal/infra/source"
+	"github.com/krau/ManyACG/internal/infra/storage"
+	"github.com/krau/ManyACG/internal/interface/rest"
+	"github.com/krau/ManyACG/internal/model/dto"
+	"github.com/krau/ManyACG/internal/model/entity"
+	"github.com/krau/ManyACG/internal/service"
+	"github.com/krau/ManyACG/internal/shared"
+	"github.com/krau/ManyACG/internal/shared/errs"
+	"github.com/ncruces/go-sqlite3/gormlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+var restTestCache string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "manyacg-rest-test-*")
+	if err != nil {
+		panic(err)
+	}
+	restTestCache = filepath.Join(dir, "cache")
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(fmt.Sprintf("[storage]\ncache_dir = %q\n", restTestCache)), 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		panic(err)
+	}
+	origWD, _ := os.Getwd()
+	_ = os.Chdir(dir)
+	_ = runtimecfg.Get()
+	if origWD != "" {
+		_ = os.Chdir(origWD)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+type testNamer struct{}
+
+func (testNamer) MatchesSourceURL(text string) (string, bool) {
+	for tok := range strings.FieldsSeq(text) {
+		if strings.HasPrefix(tok, "https://pixiv.test/artworks/") {
+			return tok, true
+		}
+	}
+	return "", false
+}
+
+func (testNamer) PrettyFileName(_ shared.ArtworkLike, pic shared.PictureLike) string {
+	return fmt.Sprintf("img_%d.png", pic.GetIndex())
+}
+
+type testFetcher struct {
+	artworks map[string]*dto.FetchedArtwork
+}
+
+func (f *testFetcher) GetArtworkInfo(_ context.Context, sourceURL string) (*dto.FetchedArtwork, error) {
+	aw, ok := f.artworks[sourceURL]
+	if !ok {
+		return nil, errs.ErrRecordNotFound
+	}
+	return aw, nil
+}
+
+type testStorage struct{ dir string }
+
+func (s *testStorage) Init(context.Context) error { return nil }
+func (s *testStorage) Save(_ context.Context, r io.Reader, relPath string) (*shared.StorageDetail, error) {
+	full := filepath.Join(s.dir, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(full, data, 0o600); err != nil {
+		return nil, err
+	}
+	return &shared.StorageDetail{Type: shared.StorageTypeLocal, Path: relPath, Mime: "image/png"}, nil
+}
+func (s *testStorage) GetFile(_ context.Context, detail shared.StorageDetail) (io.ReadCloser, error) {
+	return os.Open(filepath.Join(s.dir, filepath.FromSlash(detail.Path)))
+}
+func (s *testStorage) Delete(_ context.Context, detail shared.StorageDetail) error {
+	err := os.Remove(filepath.Join(s.dir, filepath.FromSlash(detail.Path)))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
+type testChannelPub struct {
+	nextID int
+}
+
+func (p *testChannelPub) Available() bool  { return true }
+func (p *testChannelPub) ChannelID() int64 { return -100999 }
+func (p *testChannelPub) BotID() int64     { return 123 }
+func (p *testChannelPub) ChannelMessageURL(messageID int) string {
+	return fmt.Sprintf("https://t.me/c/999/%d", messageID)
+}
+func (p *testChannelPub) PublishArtwork(_ context.Context, aw *entity.CachedArtworkData) ([]service.PublishedMediaMeta, error) {
+	out := make([]service.PublishedMediaMeta, 0, len(aw.Pictures))
+	for i := range aw.Pictures {
+		p.nextID++
+		out = append(out, service.PublishedMediaMeta{
+			MediaType:  service.PublishedMediaTypePhoto,
+			Index:      i,
+			ChannelID:  p.ChannelID(),
+			MessageID:  p.nextID,
+			FileID:     fmt.Sprintf("f%d", p.nextID),
+			MessageURL: p.ChannelMessageURL(p.nextID),
+		})
+	}
+	return out, nil
+}
+func (p *testChannelPub) RefreshCaption(context.Context, *entity.Artwork) error { return nil }
+func (p *testChannelPub) SendToChat(_ context.Context, chatID int64, _ shared.ArtworkLike) ([]service.PublishedMediaMeta, error) {
+	p.nextID++
+	return []service.PublishedMediaMeta{{MediaType: service.PublishedMediaTypePhoto, Index: 0, ChannelID: chatID, MessageID: p.nextID}}, nil
+}
+
+func makePNGBytes(t *testing.T, w, h int, seed byte) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.Set(x, y, color.RGBA{R: seed + byte(x*3), G: byte(y * 5), B: byte((x ^ y) * 7), A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+type restTestSuite struct {
+	restApp *rest.RestApp
+	serv    *service.Service
+	jobMgr  *service.PublishJobManager
+	fetcher *testFetcher
+	imgSrv  *httptest.Server
+	pngA    []byte
+}
+
+func newRestTestSuite(t *testing.T, restCfg runtimecfg.RestConfig, withChannel bool) *restTestSuite {
+	t.Helper()
+	dir := t.TempDir()
+	storDir := filepath.Join(dir, "storage")
+
+	gdb, err := gorm.Open(gormlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := gdb.AutoMigrate(
+		&entity.Artist{}, &entity.Tag{}, &entity.TagAlias{}, &entity.Artwork{},
+		&entity.Picture{}, &entity.Video{}, &entity.UgoiraMeta{},
+		&entity.CachedArtwork{}, &entity.DeletedRecord{}, &entity.ApiKey{},
+		&entity.PictureVisionResult{},
+	); err != nil {
+		t.Fatal(err)
+	}
+	db := database.NewFromGorm(gdb)
+
+	kv, err := kvstor.Open(runtimecfg.KVDBConfig{
+		Type: "bbolt", Path: filepath.Join(dir, "kv.bbolt"),
+		Bucket: "manyacg", TTLBucket: "manyacg_ttl", TTLBatchLimit: 100, TTLSweepPeriod: 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = kv.Close() })
+
+	pngA := makePNGBytes(t, 48, 48, 20)
+	pngPromo := makePNGBytes(t, 32, 120, 90)
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		switch r.URL.Path {
+		case "/a.png":
+			_, _ = w.Write(pngA)
+		case "/promo.png":
+			_, _ = w.Write(pngPromo)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(imgSrv.Close)
+
+	fetcher := &testFetcher{artworks: make(map[string]*dto.FetchedArtwork)}
+	var opts []service.Option
+	opts = append(opts, service.WithArtworkFetcher(fetcher))
+	if withChannel {
+		opts = append(opts, service.WithChannelPublisher(&testChannelPub{}))
+	}
+	serv := service.NewService(
+		db, nil, nil,
+		map[shared.StorageType]storage.Storage{shared.StorageTypeLocal: &testStorage{dir: storDir}},
+		map[shared.SourceType]source.ArtworkNamer{shared.SourceTypePixiv: testNamer{}},
+		runtimecfg.StorageConfig{OriginalType: string(shared.StorageTypeLocal), CacheDir: restTestCache},
+		opts...,
+	)
+	jobMgr := service.NewPublishJobManager(serv, kv)
+
+	appCfg := runtimecfg.AppConfig{
+		Role:         runtimecfg.RoleMain,
+		Capabilities: runtimecfg.Capabilities{runtimecfg.CapabilityRead},
+	}
+	restApp, err := rest.New(restCfg, appCfg, serv, kv, rest.WithPublishJobManager(jobMgr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &restTestSuite{
+		restApp: restApp,
+		serv:    serv,
+		jobMgr:  jobMgr,
+		fetcher: fetcher,
+		imgSrv:  imgSrv,
+		pngA:    pngA,
+	}
+}
+
+func TestRestConfigValidationAndAdminAddrIsolation(t *testing.T) {
+	// Config validation: worker node cannot set admin_addr.
+	if err := (runtimecfg.RestConfig{AdminAddr: "127.0.0.1:8081"}).Validate(false); err == nil {
+		t.Fatal("expected error for admin_addr on worker node")
+	}
+	// Wildcard + loopback overlap on same port rejected.
+	if err := (runtimecfg.RestConfig{Enable: true, Addr: "0.0.0.0:8080", AdminAddr: "127.0.0.1:8080"}).Validate(true); err == nil {
+		t.Fatal("expected overlap error on port 8080")
+	}
+	// IPv6 address valid.
+	if err := (runtimecfg.RestConfig{Enable: true, Addr: ":8080", AdminAddr: "[::1]:8081"}).Validate(true); err != nil {
+		t.Fatalf("expected IPv6 admin_addr to be valid, got %v", err)
+	}
+	// Normalized equivalent wildcard addresses share main listener.
+	if (runtimecfg.RestConfig{Enable: true, Addr: ":8080", AdminAddr: "0.0.0.0:8080"}).SeparateAdminListener(true) {
+		t.Fatal("expected :8080 and 0.0.0.0:8080 to normalize as same listener")
+	}
+
+	// Admin-only mode (rest.enable=false, admin_addr set).
+	sAdminOnly := newRestTestSuite(t, runtimecfg.RestConfig{
+		Enable:    false,
+		AdminAddr: "127.0.0.1:8081",
+	}, true)
+	if sAdminOnly.restApp.MainApp() != nil || sAdminOnly.restApp.AdminApp() == nil {
+		t.Fatal("expected only AdminApp when rest.enable=false and admin_addr is set")
+	}
+
+	// Isolated mode: MainApp 404s /api/v1/admin/*, keeps legacy /api/v1/artwork/fetch;
+	// AdminApp serves /api/v1/admin/* without wildcard CORS.
+	sIso := newRestTestSuite(t, runtimecfg.RestConfig{
+		Enable:    true,
+		Addr:      "0.0.0.0:8080",
+		AdminAddr: "127.0.0.1:8081",
+	}, true)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/artworks/publish", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := sIso.restApp.MainApp().Test(req)
+	if err != nil {
+		t.Fatalf("MainApp request failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on MainApp for /api/v1/admin/*, got %d", resp.StatusCode)
+	}
+	if sIso.restApp.MainApp().Config().BodyLimit != fiber.DefaultBodyLimit {
+		t.Fatalf("isolated MainApp should keep default BodyLimit (%d), got %d", fiber.DefaultBodyLimit, sIso.restApp.MainApp().Config().BodyLimit)
+	}
+	isoReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/artworks/publish", strings.NewReader(`{}`))
+	isoReq.Header.Set("Content-Type", "application/json")
+	isoReq.Header.Set("Origin", "https://evil.example")
+	isoResp, err := sIso.restApp.AdminApp().Test(isoReq)
+	if err != nil {
+		t.Fatalf("AdminApp request failed: %v", err)
+	}
+	if isoResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on AdminApp, got %d", isoResp.StatusCode)
+	}
+	if got := isoResp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("isolated AdminApp should not send wildcard CORS header, got %q", got)
+	}
+}
+
+func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
+	suite := newRestTestSuite(t, runtimecfg.RestConfig{
+		Enable:    true,
+		Addr:      "0.0.0.0:8080",
+		AdminAddr: "127.0.0.1:8081",
+		Limit: runtimecfg.LimiterConfig{
+			Enable:     true,
+			Expiration: 60,
+			Max:        1,
+		},
+	}, true)
+	ctx := context.Background()
+
+	_, err := suite.serv.CreateApiKey(ctx, "key_fetch_only", 1, []shared.Permission{shared.PermissionFetchArtwork}, "fetch only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = suite.serv.CreateApiKey(ctx, "key_post_one", 1, []shared.Permission{shared.PermissionPostArtwork}, "post quota 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = suite.serv.CreateApiKey(ctx, "key_sudo", 0, []shared.Permission{shared.PermissionSudo}, "agent sudo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	url1 := "https://pixiv.test/artworks/5001"
+	url2 := "https://pixiv.test/artworks/5002"
+	suite.fetcher.artworks[url1] = &dto.FetchedArtwork{
+		Title:      "API Test Artwork",
+		SourceType: shared.SourceTypePixiv,
+		SourceURL:  url1,
+		Tags:       []string{"anime"},
+		Artist:     &dto.FetchedArtist{Name: "APIArtist", UID: "aa1"},
+		Pictures: []*dto.FetchedPicture{
+			{Index: 0, Width: 48, Height: 48, Original: suite.imgSrv.URL + "/a.png", Thumbnail: suite.imgSrv.URL + "/a.png"},
+			{Index: 1, Width: 32, Height: 120, Original: suite.imgSrv.URL + "/promo.png", Thumbnail: suite.imgSrv.URL + "/promo.png"},
+		},
+	}
+	suite.fetcher.artworks[url2] = &dto.FetchedArtwork{
+		Title:      "API Async Artwork",
+		SourceType: shared.SourceTypePixiv,
+		SourceURL:  url2,
+		Artist:     &dto.FetchedArtist{Name: "APIArtist", UID: "aa1"},
+		Pictures: []*dto.FetchedPicture{
+			{Index: 0, Width: 48, Height: 48, Original: suite.imgSrv.URL + "/a.png"},
+		},
+	}
+
+	adminApp := suite.restApp.AdminApp()
+	doJSON := func(app *fiber.App, method, path, apiKey string, useBearer bool, body any) (*http.Response, map[string]any) {
+		t.Helper()
+		var r io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, r)
+		req.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			if useBearer {
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+			} else {
+				req.Header.Set("X-API-KEY", apiKey)
+			}
+		}
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var parsed map[string]any
+		_ = json.Unmarshal(raw, &parsed)
+		return resp, parsed
+	}
+
+	// 1. fetch-only key cannot use refresh=true (requires edit_artwork -> 403).
+	resp, _ := doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/fetch", "key_fetch_only", false, map[string]any{
+		"url":     url1,
+		"refresh": true,
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for refresh=true with fetch-only key, got %d", resp.StatusCode)
+	}
+
+	// 2. Valid fetch via Bearer auth succeeds and returns preview_path + suspicious_promo.
+	resp, body := doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/fetch", "key_fetch_only", true, map[string]any{"url": url1})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on fetch, got %d: %v", resp.StatusCode, body)
+	}
+	data := body["data"].(map[string]any)
+	cacheID := data["cache_id"].(string)
+	pics := data["pictures"].([]any)
+	if len(pics) != 2 {
+		t.Fatalf("expected 2 fetched pictures, got %d", len(pics))
+	}
+	pic0 := pics[0].(map[string]any)
+	pic1 := pics[1].(map[string]any)
+	if !strings.Contains(pic0["preview_path"].(string), cacheID+"/picture/0") {
+		t.Fatalf("unexpected preview_path on pic0: %v", pic0["preview_path"])
+	}
+	if promo, _ := pic1["suspicious_promo"].(bool); !promo {
+		t.Fatalf("expected pic1 to be flagged suspicious_promo=true, got %v", pic1)
+	}
+
+	// 3. Cross-namespace cache_id probing is rejected with 400.
+	badCacheReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/artworks/cache/telegram:bot:username:1/picture/0", nil)
+	badCacheReq.Header.Set("X-API-KEY", "key_sudo")
+	badCacheResp, err := adminApp.Test(badCacheReq)
+	if err != nil {
+		t.Fatalf("bad cache_id request failed: %v", err)
+	}
+	if badCacheResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on non-OUID cache_id, got %d", badCacheResp.StatusCode)
+	}
+
+	// 4. Cache preview proxy returns image + nosniff header.
+	imgReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/admin/artworks/cache/%s/picture/0?size=original", cacheID), nil)
+	imgReq.Header.Set("X-API-KEY", "key_sudo")
+	imgResp, err := adminApp.Test(imgReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgBytes, _ := io.ReadAll(imgResp.Body)
+	_ = imgResp.Body.Close()
+	if imgResp.StatusCode != http.StatusOK || !bytes.Equal(imgBytes, suite.pngA) {
+		t.Fatalf("unexpected preview proxy response: status=%d len=%d", imgResp.StatusCode, len(imgBytes))
+	}
+	if imgResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options: nosniff")
+	}
+
+	// 5. Multipart dedup rejects non-image payloads with 400 (never silent 200 []).
+	var badMP bytes.Buffer
+	bw := multipart.NewWriter(&badMP)
+	bfw, _ := bw.CreateFormFile("file", "notimage.txt")
+	_, _ = bfw.Write([]byte("definitely not an image"))
+	_ = bw.Close()
+	badDedupReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/artworks/dedup", &badMP)
+	badDedupReq.Header.Set("Content-Type", bw.FormDataContentType())
+	badDedupReq.Header.Set("X-API-KEY", "key_sudo")
+	badDedupResp, err := adminApp.Test(badDedupReq)
+	if err != nil {
+		t.Fatalf("invalid dedup upload request failed: %v", err)
+	}
+	if badDedupResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid image upload, got %d", badDedupResp.StatusCode)
+	}
+
+	// 5b. Invalid query parameter on DELETE /cache returns 400 (not 500).
+	badQueryReq := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/artworks/cache?source_url="+url1+"&clear_file_ids=notabool", nil)
+	badQueryReq.Header.Set("X-API-KEY", "key_sudo")
+	badQueryResp, err := adminApp.Test(badQueryReq)
+	if err != nil {
+		t.Fatalf("bad query request failed: %v", err)
+	}
+	if badQueryResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid clear_file_ids query param, got %d", badQueryResp.StatusCode)
+	}
+
+	// 6. Sync publish (auto_exclude_promo) -> 409 already exists -> Patch -> Reindex 503 -> Delete -> 409 deleted -> force_undelete succeeds.
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
+		"cache_id":           cacheID,
+		"auto_exclude_promo": true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on publish, got %d: %v", resp.StatusCode, body)
+	}
+	pubData := body["data"].(map[string]any)
+	if int(pubData["selected_count"].(float64)) != 1 || int(pubData["total_count"].(float64)) != 2 {
+		t.Fatalf("expected auto_exclude_promo to select 1/2, got %v/%v", pubData["selected_count"], pubData["total_count"])
+	}
+	artworkID := pubData["artwork"].(map[string]any)["id"].(string)
+
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
+		"source_url": url1,
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 already_exists on duplicate publish, got %d: %v", resp.StatusCode, body)
+	}
+
+	resp, _ = doJSON(adminApp, http.MethodPatch, "/api/v1/admin/artworks/"+artworkID, "key_sudo", false, map[string]any{"title": "Updated"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on patch, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/"+artworkID+"/reindex", "key_sudo", false, nil)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on reindex when search engine disabled, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(adminApp, http.MethodDelete, "/api/v1/admin/artworks/"+artworkID, "key_sudo", false, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on delete, got %d", resp.StatusCode)
+	}
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
+		"source_url": url1,
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 deleted before force_undelete, got %d: %v", resp.StatusCode, body)
+	}
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
+		"source_url":     url1,
+		"force_undelete": true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on force_undelete republish, got %d: %v", resp.StatusCode, body)
+	}
+
+	// 7. Quota=1 async submit succeeds AND polling GET /publish/jobs/:id STILL succeeds (no lockout!).
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_post_one", false, map[string]any{
+		"source_url": url2,
+		"async":      true,
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d: %v", resp.StatusCode, body)
+	}
+	jobID := body["data"].(map[string]any)["job_id"].(string)
+	suite.jobMgr.Wait(5 * time.Second)
+
+	resp, body = doJSON(adminApp, http.MethodGet, "/api/v1/admin/artworks/publish/jobs/"+jobID, "key_post_one", false, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 polling job even after quota=1 exhausted, got %d: %v", resp.StatusCode, body)
+	}
+	if body["data"].(map[string]any)["status"] != string(service.PublishJobStatusSucceeded) {
+		t.Fatalf("expected job succeeded, got %v", body)
+	}
+
+	// 8. Public read route AND legacy API-key route are NOT rate-limit-bypassed by arbitrary X-API-KEY headers.
+	for i := range 2 {
+		pubReq := httptest.NewRequest(http.MethodGet, "/api/v1/artwork/count", nil)
+		pubReq.Header.Set("X-API-KEY", "key_sudo")
+		pubReq.Header.Set("X-Forwarded-For", "198.51.100.7")
+		r, err := suite.restApp.MainApp().Test(pubReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if i == 1 && r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected public route to still enforce rate limit (429) even with X-API-KEY, got %d", r.StatusCode)
+		}
+	}
+	for i := range 2 {
+		legacyReq := httptest.NewRequest(http.MethodGet, "/api/v1/artwork/fetch?url="+url1, nil)
+		legacyReq.Header.Set("X-API-KEY", "invalid_guess_key")
+		legacyReq.Header.Set("X-Forwarded-For", "198.51.100.8")
+		r, err := suite.restApp.MainApp().Test(legacyReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if i == 1 && r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected invalid X-API-KEY on legacy route to hit IP rate limit (429), got %d", r.StatusCode)
+		}
+	}
+}

@@ -28,6 +28,20 @@ type DB struct {
 	db *gorm.DB
 }
 
+func NewFromGorm(db *gorm.DB) *DB {
+	return &DB{db: db}
+}
+
+// Open opens a standalone database connection without writing startup logs or running migrations.
+// Intended for CLI subcommands that must keep stdout clean (e.g. --json output).
+func Open(ctx context.Context, cfg runtimecfg.Config) (*DB, error) {
+	db, err := openDatabase(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &DB{db: db}, nil
+}
+
 func Default() *DB {
 	if defaultDB == nil {
 		log.Fatal("database not initialized, please call Init() first")

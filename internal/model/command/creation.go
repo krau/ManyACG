@@ -15,8 +15,9 @@ type ArtworkCreation struct {
 	Pictures    []ArtworkPictureCreation
 	UgoiraMetas []*ArtworkUgoiraCreation
 	Videos      []ArtworkVideoCreation
-	ID          ouid.OUID
-	R18         bool
+	ID            ouid.OUID
+	R18           bool
+	ForceUndelete bool
 }
 
 type ArtworkArtistCreation struct {

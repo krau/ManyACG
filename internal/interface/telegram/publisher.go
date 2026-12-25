@@ -1,0 +1,119 @@
+package telegram
+
+import (
+	"context"
+	"strings"
+
+	"github.com/krau/ManyACG/internal/interface/telegram/handlers/utils"
+	"github.com/krau/ManyACG/internal/model/entity"
+	"github.com/krau/ManyACG/internal/service"
+	"github.com/krau/ManyACG/internal/shared"
+	"github.com/krau/ManyACG/internal/shared/errs"
+	"github.com/mymmrac/telego"
+	"github.com/mymmrac/telego/telegoutil"
+	"github.com/samber/oops"
+)
+
+var _ service.ChannelPublisher = (*BotApp)(nil)
+
+func (b *BotApp) Available() bool {
+	return b != nil && b.bot != nil && b.meta != nil && b.meta.ChannelAvailable()
+}
+
+func (b *BotApp) ChannelID() int64 {
+	if b == nil || b.meta == nil {
+		return 0
+	}
+	return b.meta.ChannelChatID().ID
+}
+
+func (b *BotApp) BotID() int64 {
+	if b == nil || b.meta == nil {
+		return 0
+	}
+	return b.meta.BotID()
+}
+
+func (b *BotApp) ChannelMessageURL(messageID int) string {
+	if b == nil || b.meta == nil || messageID == 0 {
+		return ""
+	}
+	return b.meta.ChannelMessageURL(messageID)
+}
+
+func (b *BotApp) PublishArtwork(ctx context.Context, artwork *entity.CachedArtworkData) ([]service.PublishedMediaMeta, error) {
+	if !b.Available() {
+		return nil, oops.New("telegram channel publisher is not available")
+	}
+	caption := utils.ChannelArtworkCaption(ctx, b.store, artwork)
+	results, err := utils.SendArtworkMediaGroupWithCaption(ctx, b.bot, b.serv, b.meta, b.meta.ChannelChatID(), artwork, caption)
+	if err != nil {
+		return nil, err
+	}
+	return b.convertMediaGroupResults(b.meta.ChannelChatID().ID, results), nil
+}
+
+func (b *BotApp) RefreshCaption(ctx context.Context, artwork *entity.Artwork) error {
+	if !b.Available() || artwork == nil {
+		return errs.ErrChannelUnavailable
+	}
+	first := artwork.FirstMedia()
+	if first == nil {
+		return errs.ErrArtworkNotInChannel
+	}
+	msgID := first.GetTelegramInfo().MessageID(b.meta.ChannelChatID().ID)
+	if msgID == 0 {
+		return errs.ErrArtworkNotInChannel
+	}
+	caption := utils.ChannelArtworkCaption(ctx, b.store, artwork)
+	_, err := b.bot.EditMessageCaption(ctx, telegoutil.
+		EditMessageCaption(b.meta.ChannelChatID(), msgID, caption).
+		WithParseMode(telego.ModeHTML))
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "message is not modified") {
+		return nil
+	}
+	return err
+}
+
+func (b *BotApp) SendToChat(ctx context.Context, chatID int64, artwork shared.ArtworkLike) ([]service.PublishedMediaMeta, error) {
+	if b == nil || b.bot == nil || b.meta == nil {
+		return nil, oops.New("telegram bot is not available")
+	}
+	caption := utils.ChannelArtworkCaption(ctx, b.store, artwork)
+	results, err := utils.SendArtworkMediaGroupWithCaption(ctx, b.bot, b.serv, b.meta, telegoutil.ID(chatID), artwork, caption)
+	if err != nil {
+		return nil, err
+	}
+	return b.convertMediaGroupResults(chatID, results), nil
+}
+
+func (b *BotApp) convertMediaGroupResults(chatID int64, results []utils.MediaGroupResultMessage) []service.PublishedMediaMeta {
+	out := make([]service.PublishedMediaMeta, 0, len(results))
+	isMainChannel := b.meta != nil && chatID == b.meta.ChannelChatID().ID
+	for _, r := range results {
+		var mt service.PublishedMediaType
+		switch r.Type {
+		case utils.MediaResultTypePhoto:
+			mt = service.PublishedMediaTypePhoto
+		case utils.MediaResultTypeUgoira:
+			mt = service.PublishedMediaTypeUgoira
+		case utils.MediaResultTypeVideo:
+			mt = service.PublishedMediaTypeVideo
+		default:
+			continue
+		}
+		meta := service.PublishedMediaMeta{
+			MediaType:    mt,
+			Index:        r.Index,
+			ChannelID:    chatID,
+			MessageID:    r.Message.MessageID,
+			MediaGroupID: r.Message.MediaGroupID,
+			FileID:       r.FileID,
+		}
+		if isMainChannel && r.Message.MessageID != 0 {
+			meta.MessageURL = b.meta.ChannelMessageURL(r.Message.MessageID)
+		}
+		out = append(out, meta)
+	}
+	return out
+}

@@ -10,19 +10,13 @@ import (
 	"github.com/krau/ManyACG/internal/infra/config/runtimecfg"
 	"github.com/krau/ManyACG/internal/model/converter"
 	"github.com/krau/ManyACG/internal/model/dto"
-	"github.com/krau/ManyACG/internal/model/entity"
 	"github.com/krau/ManyACG/internal/service"
 	"github.com/krau/ManyACG/internal/shared/errs"
 	"github.com/krau/ManyACG/pkg/log"
 )
 
-// Poster 应该完成所有创建工作, 包括文件存储等
-type ArtworkPoster interface {
-	PostAndCreateArtwork(ctx context.Context, artwork *entity.CachedArtworkData) error
-}
-
-func StartPoster(ctx context.Context, cfg runtimecfg.SchedulerConfig, poster ArtworkPoster, serv *service.Service) {
-	if !cfg.Enable || poster == nil {
+func StartPoster(ctx context.Context, cfg runtimecfg.SchedulerConfig, serv *service.Service, onPublished func(context.Context, *service.PublishArtworkResult)) {
+	if !cfg.Enable || serv == nil {
 		return
 	}
 	sources := serv.SourcePollers()
@@ -30,6 +24,12 @@ func StartPoster(ctx context.Context, cfg runtimecfg.SchedulerConfig, poster Art
 		log.Warn("scheduler: no source pollers registered, not starting")
 		return
 	}
+	dedupPolicy, err := service.ParseDedupPolicy(cfg.DedupPolicy)
+	if err != nil {
+		log.Warn("scheduler: invalid dedup_policy, falling back to warn", "policy", cfg.DedupPolicy, "err", err)
+		dedupPolicy = service.DedupPolicyWarn
+	}
+
 	ticker := time.NewTicker(time.Duration(cfg.Interval) * time.Second)
 	defer ticker.Stop()
 	limit := cfg.Limit
@@ -81,23 +81,46 @@ func StartPoster(ctx context.Context, cfg runtimecfg.SchedulerConfig, poster Art
 			if exist == nil {
 				continue
 			}
-			posted, err := serv.GetArtworkByURL(ctx, exist.SourceURL)
-			if err == nil && posted != nil {
+			if posted, err := serv.GetArtworkByURL(ctx, exist.SourceURL); err == nil && posted != nil {
 				continue
 			}
-			deleted := serv.CheckDeletedByURL(ctx, exist.SourceURL)
-			if deleted {
+			if serv.CheckDeletedByURL(ctx, exist.SourceURL) {
 				continue
 			}
 			data := exist.Artwork.Data()
 			if data == nil || len(data.Pictures) == 0 {
 				continue
 			}
-			if err := poster.PostAndCreateArtwork(ctx, data); err != nil {
-				log.Error("posting artwork", "url", exist.SourceURL, "err", err)
+
+			skipChannel := cfg.SkipChannel || !serv.ChannelPublisherAvailable()
+			res, err := serv.PublishArtwork(ctx, service.PublishArtworkRequest{
+				SourceURL:        exist.SourceURL,
+				AutoExcludePromo: cfg.AutoExcludePromo,
+				DedupPolicy:      dedupPolicy,
+				SkipChannel:      skipChannel,
+			})
+			if err != nil {
+				switch {
+				case errors.Is(err, errs.ErrArtworkAlreadyExist),
+					errors.Is(err, errs.ErrArtworkDeleted),
+					errors.Is(err, errs.ErrArtworkPosting):
+					log.Debug("scheduler: skipping artwork", "url", exist.SourceURL, "reason", err)
+				case errors.Is(err, errs.ErrArtworkDuplicate):
+					log.Info("scheduler: skipped duplicate artwork", "url", exist.SourceURL, "err", err)
+				default:
+					log.Error("posting artwork", "url", exist.SourceURL, "err", err)
+				}
 				continue
 			}
-			log.Info("posted artwork", "url", exist.SourceURL)
+			if onPublished != nil {
+				onPublished(ctx, res)
+			}
+			log.Info("posted artwork",
+				"url", exist.SourceURL,
+				"artwork_id", res.Artwork.ID.Hex(),
+				"channel_posted", res.ChannelPosted,
+				"similar_hits", len(res.SimilarPictures),
+			)
 		}
 	}
 	doTask()

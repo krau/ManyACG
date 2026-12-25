@@ -1,4 +1,4 @@
-package utils
+package service
 
 import (
 	"bytes"
@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/krau/ManyACG/internal/service"
 	"github.com/krau/ManyACG/pkg/osutil"
 	"github.com/krau/ManyACG/pkg/strutil"
 )
@@ -114,8 +113,9 @@ func TestDownloadAndDecodePictureConcurrentRecovery(t *testing.T) {
 		file *osutil.File
 		err  error
 	}
+	serv := &Service{}
 	call := func(callCtx context.Context, ch chan result) {
-		f, _, err := downloadAndDecodePicture(callCtx, &service.Service{}, url)
+		f, _, err := serv.DownloadAndDecodePicture(callCtx, url)
 		ch <- result{f, err}
 	}
 	firstResult, secondResult := make(chan result, 1), make(chan result, 1)
@@ -126,7 +126,7 @@ func TestDownloadAndDecodePictureConcurrentRecovery(t *testing.T) {
 		t.Fatal("first decoder did not start")
 	}
 
-	other, _, err := downloadAndDecodePicture(ctx, &service.Service{}, srv.URL+"/other.png")
+	other, _, err := serv.DownloadAndDecodePicture(ctx, srv.URL+"/other.png")
 	if err != nil {
 		t.Fatalf("unrelated URL blocked by recovery: %v", err)
 	}

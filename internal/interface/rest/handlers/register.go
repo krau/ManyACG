@@ -3,19 +3,25 @@ package handlers
 import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/krau/ManyACG/internal/infra/config/runtimecfg"
+	"github.com/krau/ManyACG/internal/interface/rest/common"
+	"github.com/krau/ManyACG/internal/shared"
 )
 
-func Register(router fiber.Router, cfg runtimecfg.RestConfig, app runtimecfg.AppConfig, hasTelegramBot bool) {
+func Register(router fiber.Router, cfg runtimecfg.RestConfig, app runtimecfg.AppConfig, hasTelegramBot bool, mountAdmin bool) {
 	router.Get("/myip", MyIP(cfg))
 	if app.IsMain() {
-		artworkGroup := router.Group("/artwork")
-		artworkGroup.Get("/fetch", HandleFetchArtwork)
-		artworkGroup.Post("/fetch", HandleFetchArtwork)
-	}
-	if app.IsMain() && hasTelegramBot {
-		tgbotGroup := router.Group("/bot")
-		tgbotGroup.Get("/send_artwork_info", HandleSendArtworkInfoByTelegramBot)
-		tgbotGroup.Post("/send_artwork_info", HandleSendArtworkInfoByTelegramBot)
+		// Legacy aliases kept for backwards compatibility.
+		legacyArtworkGroup := router.Group("/artwork")
+		legacyArtworkGroup.Get("/fetch", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleFetchArtwork)
+		legacyArtworkGroup.Post("/fetch", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleFetchArtwork)
+		if hasTelegramBot {
+			legacyBotGroup := router.Group("/bot")
+			legacyBotGroup.Get("/send_artwork_info", common.RequireAPIKey(shared.PermissionSendArtworkInfo), HandleSendArtworkInfoByTelegramBot)
+			legacyBotGroup.Post("/send_artwork_info", common.RequireAPIKey(shared.PermissionSendArtworkInfo), HandleSendArtworkInfoByTelegramBot)
+		}
+		if mountAdmin {
+			RegisterAdmin(router.Group("/admin"), cfg, hasTelegramBot)
+		}
 	}
 	if !app.Capabilities.Has(runtimecfg.CapabilityRead) {
 		return
@@ -49,4 +55,30 @@ func Register(router fiber.Router, cfg runtimecfg.RestConfig, app runtimecfg.App
 	sitemapGroup.Get("/summary", GetHandleSitemapSummary(cfg))
 	sitemapGroup.Get("/artworks", GetHandleSitemapArtworks(cfg))
 	sitemapGroup.Get("/artists", GetHandleSitemapArtists(cfg))
+}
+
+// RegisterAdmin mounts all programmatic admin/write endpoints under the given router (typically /api/v1/admin).
+func RegisterAdmin(admin fiber.Router, cfg runtimecfg.RestConfig, hasTelegramBot bool) {
+	artworks := admin.Group("/artworks")
+	artworks.Get("/fetch", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleFetchArtwork)
+	artworks.Post("/fetch", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleFetchArtwork)
+	artworks.Get("/cache/:cache_id/picture/:index", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleGetCachedArtworkPicture)
+	artworks.Delete("/cache", common.RequireAPIKey(shared.PermissionEditArtwork), HandleRefreshArtworkCache)
+	artworks.Post("/dedup", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleDedupArtwork)
+	artworks.Post("/publish", common.RequireAPIKey(shared.PermissionPostArtwork), HandlePublishArtwork)
+	artworks.Get("/publish/jobs/:job_id", common.RequireAPIKeyAllowExhausted(shared.PermissionPostArtwork), HandleGetPublishJob)
+
+	artworks.Patch("/:id", common.RequireAPIKey(shared.PermissionEditArtwork), HandlePatchArtwork)
+	artworks.Delete("/:id", common.RequireAPIKey(shared.PermissionDeleteArtwork), HandleDeleteArtwork)
+	artworks.Delete("/:id/pictures/:picture_id", common.RequireAPIKey(shared.PermissionDeleteArtwork), HandleDeleteArtworkPicture)
+	artworks.Post("/:id/autotag", common.RequireAPIKey(shared.PermissionEditArtwork), HandleAutoTagArtwork)
+	artworks.Post("/:id/reindex", common.RequireAPIKey(shared.PermissionEditArtwork), HandleReindexArtwork)
+	artworks.Post("/:id/recaption", common.RequireAPIKey(shared.PermissionEditArtwork), HandleRecaptionArtwork)
+
+	if hasTelegramBot {
+		bot := admin.Group("/bot")
+		bot.Get("/send_artwork_info", common.RequireAPIKey(shared.PermissionSendArtworkInfo), HandleSendArtworkInfoByTelegramBot)
+		bot.Post("/send_artwork_info", common.RequireAPIKey(shared.PermissionSendArtworkInfo), HandleSendArtworkInfoByTelegramBot)
+		bot.Post("/sendto", common.RequireAPIKey(shared.PermissionPostArtwork), HandleSendtoChatByTelegramBot)
+	}
 }

@@ -147,6 +147,73 @@ func artworksResponseFromEntity(ctx fiber.Ctx, artworks []*entity.Artwork, cfg r
 	return resp, nil
 }
 
+// artworkResponseFromEntity converts a single artwork for admin responses without omitting
+// video/ugoira-only artworks that have zero pictures.
+func artworkResponseFromEntity(ctx fiber.Ctx, art *entity.Artwork, cfg runtimecfg.RestConfig,
+	serv *service.Service, includeObjects bool,
+) *ResponseArtworkItem {
+	if art == nil {
+		return nil
+	}
+	var objectSets map[ouid.OUID]*dto.PictureObjectSet
+	if includeObjects && len(art.Pictures) > 0 {
+		pictureIDs := make([]ouid.OUID, 0, len(art.Pictures))
+		for _, picture := range art.Pictures {
+			pictureIDs = append(pictureIDs, picture.ID)
+		}
+		var err error
+		objectSets, err = serv.GetPictureObjectSets(ctx.RequestCtx(), pictureIDs, true)
+		if err != nil {
+			log.Warn("load picture annotations failed; omitting annotations", "err", err)
+			objectSets = nil
+		}
+	}
+	pics := make([]ResponsePicture, 0, len(art.Pictures))
+	for _, pic := range art.Pictures {
+		thumb, regular := utils.PictureResponseUrl(ctx, pic, cfg)
+		var annotations *ResponsePictureAnnotations
+		if includeObjects && objectSets != nil {
+			annotations = pictureAnnotationsResponse(objectSets[pic.ID])
+		}
+		pics = append(pics, ResponsePicture{
+			ID:          pic.ID.Hex(),
+			Width:       pic.Width,
+			Height:      pic.Height,
+			Index:       pic.OrderIndex,
+			Hash:        pic.Phash,
+			ThumbHash:   pic.ThumbHash,
+			FileName:    serv.PrettyFileName(art, pic),
+			MessageID:   0,
+			Thumbnail:   thumb,
+			Regular:     regular,
+			Annotations: annotations,
+		})
+	}
+	var artist ResponseArtist
+	if art.Artist != nil {
+		artist = ResponseArtist{
+			ID:       art.Artist.ID.Hex(),
+			Name:     art.Artist.Name,
+			Type:     art.Artist.Type,
+			UID:      art.Artist.UID,
+			Username: art.Artist.Username,
+		}
+	}
+	return &ResponseArtworkItem{
+		ID:          art.ID.Hex(),
+		CreatedAt:   art.CreatedAt.Format("2006-01-02 15:04:05"),
+		Title:       art.Title,
+		Description: art.Description,
+		SourceURL:   art.SourceURL,
+		R18:         art.R18,
+		LikeCount:   art.LikeCount,
+		Tags:        art.GetTags(),
+		Artist:      artist,
+		SourceType:  art.SourceType,
+		Pictures:    pics,
+	}
+}
+
 func pictureAnnotationsResponse(set *dto.PictureObjectSet) *ResponsePictureAnnotations {
 	if set == nil || set.Result == nil {
 		return nil
