@@ -65,6 +65,26 @@ func PublishArtworkWithTelegramFeedback(
 	if showProgress && res != nil && res.Artwork != nil && len(res.SimilarPictures) > 0 {
 		NotifySimilarPicturesToChat(ctx, bot, meta, fromChatID, replyToMessageID, res)
 	}
+	if showProgress && bot != nil && res != nil && len(res.Warnings) > 0 {
+		var sb strings.Builder
+		sb.WriteString("⚠️ 作品已发布，但有以下提示：")
+		for _, w := range res.Warnings {
+			sb.WriteString("\n• ")
+			sb.WriteString(EscapeHTML(w))
+		}
+		warnText := sb.String()
+		go func() {
+			sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), telegramNotifyTimeout)
+			defer cancel()
+			msg := telegoutil.Message(fromChatID, warnText).WithParseMode(telego.ModeHTML)
+			if replyToMessageID != 0 {
+				msg = msg.WithReplyParameters(&telego.ReplyParameters{MessageID: replyToMessageID})
+			}
+			if _, sendErr := bot.SendMessage(sendCtx, msg); sendErr != nil {
+				log.Warn("failed to send publish warnings", "err", sendErr)
+			}
+		}()
+	}
 	return res, nil
 }
 

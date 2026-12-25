@@ -72,6 +72,7 @@ func PostArtworkCallbackQuery(ctx *telegohandler.Context, query telego.CallbackQ
 	artwork := cachedArtwork.Artwork.Data()
 	totalPics := len(artwork.Pictures)
 	excluded, _ := utils.LoadExcludedPictures(ctx, store, dataID)
+	excluded = utils.NormalizeExcluded(excluded, totalPics)
 	selectedCount := totalPics
 	if totalPics > 0 && len(excluded) > 0 {
 		filtered, filterErr := utils.FilterCachedArtworkPictures(artwork, excluded)

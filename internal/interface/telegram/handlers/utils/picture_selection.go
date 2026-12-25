@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/krau/ManyACG/internal/infra/config/runtimecfg"
@@ -93,8 +94,20 @@ func IsSuspiciousPromoPicture(pic *entity.CachedPicture) bool {
 	return service.IsSuspiciousPromoPicture(pic)
 }
 
+func stripSelectionErrorPrefix(err error) error {
+	if err == nil {
+		return nil
+	}
+	prefix := errs.ErrInvalidPictureSelection.Error() + ": "
+	if trimmed, ok := strings.CutPrefix(err.Error(), prefix); ok && trimmed != "" {
+		return errors.New(trimmed)
+	}
+	return err
+}
+
 func FilterCachedArtworkPictures(artwork *entity.CachedArtworkData, excluded []int) (*entity.CachedArtworkData, error) {
-	return service.FilterCachedArtworkPictures(artwork, excluded)
+	res, err := service.FilterCachedArtworkPictures(artwork, excluded)
+	return res, stripSelectionErrorPrefix(err)
 }
 
 func FormatExcludedSummary(total int, excluded []int) string {
@@ -102,7 +115,8 @@ func FormatExcludedSummary(total int, excluded []int) string {
 }
 
 func ParsePostSelectionArgs(args []string, total int) ([]int, bool, error) {
-	return service.ParsePostSelectionArgs(args, total)
+	excl, rev, err := service.ParsePostSelectionArgs(args, total)
+	return excl, rev, stripSelectionErrorPrefix(err)
 }
 
 // ArtworkPostKeyboardWithSelection renders the main preview keyboard, optionally adding a
