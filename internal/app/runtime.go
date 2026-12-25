@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +37,7 @@ type Runtime struct {
 	closer         func() error
 	service        *service.Service
 	kv             kvstor.KVStore
+	publishJobs    *service.PublishJobManager
 	internalServer *internalrpc.Server
 	internalAgent  *internalrpc.Agent
 	stop           func()
@@ -71,8 +73,10 @@ func NewRuntime(ctx context.Context, cfg runtimecfg.Config) (*Runtime, error) {
 	}
 	mainNode := cfg.App.IsMain()
 	botEnabled := mainNode && !cfg.Telegram.Disable
-	if !cfg.Rest.Enable && !botEnabled && !cfg.Vision.Enable && cfg.Internal.Gateway.Addr == "" && cfg.Internal.Agent.Gateway == "" {
-		return nil, fmt.Errorf("no interfaces enabled: enable REST, Telegram, object detection, the internal gateway or an internal agent")
+	restEnabled := cfg.Rest.Enable || (mainNode && strings.TrimSpace(cfg.Rest.AdminAddr) != "")
+	schedulerEnabled := mainNode && cfg.Scheduler.Enable
+	if !restEnabled && !botEnabled && !schedulerEnabled && !cfg.Vision.Enable && cfg.Internal.Gateway.Addr == "" && cfg.Internal.Agent.Gateway == "" {
+		return nil, fmt.Errorf("no interfaces enabled: enable REST, Telegram, scheduler, object detection, the internal gateway or an internal agent")
 	}
 	// 清理上次异常退出(如被强杀)残留在缓存目录的临时文件
 	if removed, err := osutil.RemoveStaleTempFiles(cfg.Storage.CacheDir, time.Hour); err != nil {
@@ -216,6 +220,9 @@ func NewRuntime(ctx context.Context, cfg runtimecfg.Config) (*Runtime, error) {
 	}
 	runtime.closer = closer
 	runtime.service = serv
+	if mainNode && resources.KV != nil {
+		runtime.publishJobs = service.NewPublishJobManager(serv, resources.KV)
+	}
 	return runtime, nil
 }
 
@@ -241,27 +248,37 @@ func (r *Runtime) Start(ctx context.Context, stop func()) error {
 	if r.cfg.App.IsMain() && r.service != nil && r.service.VisionEnabled() {
 		r.goInterface(func() { StartVisionWorker(ctx, r.cfg.Vision, r.service) })
 	}
-	var bot restcommon.TelegramBot
+	var (
+		bot         restcommon.TelegramBot
+		onScheduled func(context.Context, *service.PublishArtworkResult)
+	)
 	if botEnabled {
 		botapp, err := telegram.Init(ctx, r.service, r.kv, r.cfg.Telegram, r.cfg.App.Debug)
 		if err != nil {
 			stop()
 			return err
 		}
+		r.service.SetChannelPublisher(botapp)
+		onScheduled = botapp.NotifyAdminSimilarPictures
 		r.goInterface(func() {
 			botapp.Run(ctx, r.service, r.cfg.App.ShutdownDuration())
 			botapp.Wait()
 		})
 		bot = botapp
-		if r.cfg.Scheduler.Enable {
-			r.goInterface(func() { scheduler.StartPoster(ctx, r.cfg.Scheduler, botapp, r.service) })
-		}
 	}
 
-	if r.cfg.Rest.Enable {
+	if r.cfg.App.IsMain() && r.cfg.Scheduler.Enable {
+		r.goInterface(func() { scheduler.StartPoster(ctx, r.cfg.Scheduler, r.service, onScheduled) })
+	}
+
+	restEnabled := r.cfg.Rest.Enable || (r.cfg.App.IsMain() && strings.TrimSpace(r.cfg.Rest.AdminAddr) != "")
+	if restEnabled {
 		var opts []rest.RestAppOption
 		if bot != nil {
 			opts = append(opts, rest.WithTelegramBot(bot))
+		}
+		if r.publishJobs != nil {
+			opts = append(opts, rest.WithPublishJobManager(r.publishJobs))
 		}
 		restApp, err := rest.New(r.cfg.Rest, r.cfg.App, r.service, r.kv, opts...)
 		if err != nil {
@@ -269,7 +286,6 @@ func (r *Runtime) Start(ctx context.Context, stop func()) error {
 			return err
 		}
 		r.goInterface(func() {
-			log.Info("Starting RESTful API server", "addr", r.cfg.Rest.Addr)
 			if err := restApp.Run(ctx); err != nil {
 				r.failInterface(err)
 			}
@@ -280,6 +296,10 @@ func (r *Runtime) Start(ctx context.Context, stop func()) error {
 }
 
 func (r *Runtime) Close() error {
+	// Cancel and drain async publish jobs before shutting down internalServer, DB, KV, and ONNX engines.
+	if r.publishJobs != nil {
+		r.publishJobs.Shutdown(r.cfg.App.ShutdownDuration())
+	}
 	if r.stop != nil {
 		r.stop()
 	}

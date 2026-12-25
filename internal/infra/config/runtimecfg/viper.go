@@ -86,9 +86,12 @@ type RedisConfig struct {
 }
 
 type SchedulerConfig struct {
-	Enable   bool `toml:"enable" mapstructure:"enable" json:"enable" yaml:"enable"`
-	Interval uint `toml:"interval" mapstructure:"interval" json:"interval" yaml:"interval"`
-	Limit    int  `toml:"limit" mapstructure:"limit" json:"limit" yaml:"limit"` // 0 or negative means no limit
+	Enable           bool   `toml:"enable" mapstructure:"enable" json:"enable" yaml:"enable"`
+	Interval         uint   `toml:"interval" mapstructure:"interval" json:"interval" yaml:"interval"`
+	Limit            int    `toml:"limit" mapstructure:"limit" json:"limit" yaml:"limit"` // 0 or negative means no limit
+	DedupPolicy      string `toml:"dedup_policy" mapstructure:"dedup_policy" json:"dedup_policy" yaml:"dedup_policy"`
+	AutoExcludePromo bool   `toml:"auto_exclude_promo" mapstructure:"auto_exclude_promo" json:"auto_exclude_promo" yaml:"auto_exclude_promo"`
+	SkipChannel      bool   `toml:"skip_channel" mapstructure:"skip_channel" json:"skip_channel" yaml:"skip_channel"`
 }
 
 func (c SchedulerConfig) Validate() error {
@@ -98,6 +101,11 @@ func (c SchedulerConfig) Validate() error {
 	if c.Interval <= 10 {
 		// The fetch timeout is derived from the interval, a shorter interval would underflow it.
 		return fmt.Errorf("scheduler.interval must be greater than 10 seconds")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.DedupPolicy)) {
+	case "", "warn", "ignore", "reject":
+	default:
+		return fmt.Errorf("scheduler.dedup_policy contains unknown value %q, valid values are warn, ignore, reject", c.DedupPolicy)
 	}
 	return nil
 }
@@ -151,6 +159,9 @@ func (c Config) Validate() error {
 	readable := caps.Has(CapabilityRead)
 	if !c.Rest.Enable && readable && !mainNode {
 		return fmt.Errorf("rest.enable is required for the read capability on a worker node")
+	}
+	if err := c.Rest.Validate(mainNode); err != nil {
+		return err
 	}
 	servesAgent := caps.Has(CapabilityFetch) || caps.Has(CapabilityDownload)
 	if servesAgent && c.Internal.Agent.Gateway == "" {
