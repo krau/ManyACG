@@ -72,8 +72,14 @@ func TestValidateCustomGenerateAndMaskAPIKey(t *testing.T) {
 	if maskAPIKey("short") != "****" {
 		t.Fatalf("expected short key masked as ****, got %q", maskAPIKey("short"))
 	}
+	if maskAPIKey("12345678901") != "****" {
+		t.Fatalf("expected 11-char key masked as ****, got %q", maskAPIKey("12345678901"))
+	}
+	if got := maskAPIKey("123456789012"); got != "12...12" {
+		t.Fatalf("expected 12-char key masked as 12...12, got %q", got)
+	}
 	// Multi-byte UTF-8 safety.
-	if got := maskAPIKey("测试密钥一二三四五六七八九十"); !strings.Contains(got, "...") {
+	if got := maskAPIKey("测试密钥一二三四五六七八九十"); got != "测试...九十" {
 		t.Fatalf("unexpected multibyte masked key: %q", got)
 	}
 }

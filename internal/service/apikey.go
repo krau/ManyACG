@@ -48,6 +48,10 @@ func (s *Service) AddApiKeyQuota(ctx context.Context, key string, quota int) err
 	return s.repos.APIKey().AddApiKeyQuota(ctx, key, quota)
 }
 
+func (s *Service) AdjustApiKeyQuota(ctx context.Context, key string, delta int) (*entity.ApiKey, bool, error) {
+	return s.repos.APIKey().AdjustApiKeyQuota(ctx, key, delta)
+}
+
 func (s *Service) SetApiKeyQuota(ctx context.Context, key string, quota int) error {
 	return s.repos.APIKey().SetApiKeyQuota(ctx, key, quota)
 }

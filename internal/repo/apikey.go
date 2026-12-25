@@ -15,6 +15,7 @@ type APIKey interface {
 	IncreaseApiKeyUsed(ctx context.Context, key string) error
 	TryConsumeApiKeyQuota(ctx context.Context, key string) (bool, error)
 	AddApiKeyQuota(ctx context.Context, key string, quota int) error
+	AdjustApiKeyQuota(ctx context.Context, key string, delta int) (*entity.ApiKey, bool, error)
 	SetApiKeyQuota(ctx context.Context, key string, quota int) error
 	DeleteApiKey(ctx context.Context, key string) error
 	DeleteApiKeyByID(ctx context.Context, id ouid.OUID) error

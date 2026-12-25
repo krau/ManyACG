@@ -57,14 +57,46 @@ func (d *DB) TryConsumeApiKeyQuota(ctx context.Context, key string) (bool, error
 }
 
 func (d *DB) AddApiKeyQuota(ctx context.Context, key string, quota int) error {
+	if quota == 0 {
+		_, err := d.GetApiKeyByKey(ctx, key)
+		return err
+	}
 	res := d.db.WithContext(ctx).Model(&entity.ApiKey{}).Where("key = ?", key).Update("quota", gorm.Expr("quota + ?", quota))
 	if res.Error != nil {
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
+		if _, err := d.GetApiKeyByKey(ctx, key); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// AdjustApiKeyQuota atomically applies a signed delta to a finite API key quota
+// (requiring quota > 0 and quota + delta > 0). Returns the updated key entity.
+func (d *DB) AdjustApiKeyQuota(ctx context.Context, key string, delta int) (*entity.ApiKey, bool, error) {
+	if delta == 0 {
+		ent, err := d.GetApiKeyByKey(ctx, key)
+		if err != nil {
+			return nil, false, err
+		}
+		if ent.Quota == 0 {
+			return ent, false, nil
+		}
+		return ent, true, nil
+	}
+	res := d.db.WithContext(ctx).Model(&entity.ApiKey{}).
+		Where("key = ? AND quota > 0 AND quota + ? > 0", key, delta).
+		Update("quota", gorm.Expr("quota + ?", delta))
+	if res.Error != nil {
+		return nil, false, res.Error
+	}
+	ent, err := d.GetApiKeyByKey(ctx, key)
+	if err != nil {
+		return nil, false, err
+	}
+	return ent, res.RowsAffected == 1, nil
 }
 
 func (d *DB) SetApiKeyQuota(ctx context.Context, key string, quota int) error {
@@ -73,7 +105,9 @@ func (d *DB) SetApiKeyQuota(ctx context.Context, key string, quota int) error {
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
+		if _, err := d.GetApiKeyByKey(ctx, key); err != nil {
+			return err
+		}
 	}
 	return nil
 }

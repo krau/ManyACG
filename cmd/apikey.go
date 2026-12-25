@@ -31,6 +31,7 @@ var (
 	apiKeyReveal      bool
 	apiKeyQuotaSet    bool
 	apiKeyUnlimited   bool
+	apiKeyQuotaDelta  int
 )
 
 var apiKeyCmd = &cobra.Command{
@@ -187,20 +188,30 @@ var apiKeyListCmd = &cobra.Command{
 
 var apiKeyQuotaCmd = &cobra.Command{
 	Use:   "quota <id-or-key> [amount]",
-	Short: "Adjust quota of an API key (delta by default, or use --set / --unlimited)",
+	Short: "Adjust quota of an API key (delta by default; use --delta -N, -- -N, --set, or --unlimited)",
 	Args:  cobra.RangeArgs(1, 2),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if apiKeyUnlimited && apiKeyQuotaSet {
-			return fmt.Errorf("--unlimited and --set are mutually exclusive")
+		deltaFlagChanged := cmd.Flags().Changed("delta")
+		if apiKeyUnlimited && (apiKeyQuotaSet || deltaFlagChanged) {
+			return fmt.Errorf("--unlimited cannot be combined with --set or --delta")
+		}
+		if apiKeyQuotaSet && deltaFlagChanged {
+			return fmt.Errorf("--set and --delta are mutually exclusive")
 		}
 		var amount int
-		if apiKeyUnlimited {
+		switch {
+		case apiKeyUnlimited:
 			if len(args) > 1 {
 				return fmt.Errorf("do not pass an amount with --unlimited")
 			}
-		} else {
+		case deltaFlagChanged:
+			if len(args) > 1 {
+				return fmt.Errorf("do not pass a positional amount together with --delta")
+			}
+			amount = apiKeyQuotaDelta
+		default:
 			if len(args) != 2 {
-				return fmt.Errorf("amount is required unless --unlimited is set")
+				return fmt.Errorf("amount is required unless --unlimited or --delta is set")
 			}
 			parsed, err := strconv.Atoi(args[1])
 			if err != nil {
@@ -220,16 +231,31 @@ var apiKeyQuotaCmd = &cobra.Command{
 			return err
 		}
 
-		newQuota, err := computeUpdatedQuota(ent.Quota, amount, apiKeyQuotaSet, apiKeyUnlimited)
-		if err != nil {
-			return err
-		}
-		if err := serv.SetApiKeyQuota(cmd.Context(), ent.Key, newQuota); err != nil {
-			return err
-		}
-		updated, err := serv.GetApiKeyByID(cmd.Context(), ent.ID)
-		if err != nil {
-			return err
+		var updated *entity.ApiKey
+		if !apiKeyQuotaSet && !apiKeyUnlimited {
+			var ok bool
+			updated, ok, err = serv.AdjustApiKeyQuota(cmd.Context(), ent.Key, amount)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				if updated.Quota == 0 {
+					return fmt.Errorf("key currently has unlimited quota (0); use --set <n> to assign a finite quota")
+				}
+				return fmt.Errorf("resulting quota %d must be > 0 (use --unlimited to grant unlimited quota)", updated.Quota+amount)
+			}
+		} else {
+			newQuota, err := computeUpdatedQuota(ent.Quota, amount, apiKeyQuotaSet, apiKeyUnlimited)
+			if err != nil {
+				return err
+			}
+			if err := serv.SetApiKeyQuota(cmd.Context(), ent.Key, newQuota); err != nil {
+				return err
+			}
+			updated, err = serv.GetApiKeyByID(cmd.Context(), ent.ID)
+			if err != nil {
+				return err
+			}
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "Updated API key %s (%s) usage: %s\n",
 			updated.ID.Hex(), maskAPIKey(updated.Key), formatQuota(updated.Used, updated.Quota))
@@ -272,6 +298,7 @@ func init() {
 
 	apiKeyQuotaCmd.Flags().BoolVar(&apiKeyQuotaSet, "set", false, "Set absolute quota instead of adding a delta")
 	apiKeyQuotaCmd.Flags().BoolVar(&apiKeyUnlimited, "unlimited", false, "Set quota to unlimited (0)")
+	apiKeyQuotaCmd.Flags().IntVar(&apiKeyQuotaDelta, "delta", 0, "Signed quota delta to add (supports negative values like --delta -5)")
 
 	apiKeyCmd.AddCommand(apiKeyCreateCmd, apiKeyListCmd, apiKeyQuotaCmd, apiKeyDeleteCmd)
 	rootCmd.AddCommand(apiKeyCmd)
@@ -359,8 +386,12 @@ func formatQuota(used, quota int) string {
 
 func maskAPIKey(key string) string {
 	runes := []rune(key)
-	if len(runes) <= 10 {
+	switch {
+	case len(runes) < 12:
 		return "****"
+	case len(runes) < 20:
+		return string(runes[:2]) + "..." + string(runes[len(runes)-2:])
+	default:
+		return string(runes[:6]) + "..." + string(runes[len(runes)-4:])
 	}
-	return string(runes[:6]) + "..." + string(runes[len(runes)-4:])
 }
