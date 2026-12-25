@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 
 	"github.com/krau/ManyACG/internal/model/converter"
 	"github.com/krau/ManyACG/internal/model/entity"
 	"github.com/krau/ManyACG/internal/repo"
 	"github.com/krau/ManyACG/internal/shared"
+	"github.com/krau/ManyACG/internal/shared/errs"
 	"github.com/unvgo/ouid"
 	"gorm.io/datatypes"
 )
@@ -41,13 +43,7 @@ func (s *Service) GetOrFetchCachedArtwork(ctx context.Context, sourceURL string)
 }
 
 func (s *Service) UpdateCachedArtworkStatusByURL(ctx context.Context, sourceURL string, status shared.ArtworkStatus) error {
-	cachedArt, err := s.repos.CachedArtwork().GetCachedArtworkByURL(ctx, sourceURL)
-	if err != nil {
-		return err
-	}
-	cachedArt.Status = status
-	_, err = s.repos.CachedArtwork().SaveCachedArtwork(ctx, cachedArt)
-	return err
+	return s.repos.CachedArtwork().UpdateCachedArtworkStatusByURL(ctx, sourceURL, status)
 }
 
 func (s *Service) GetCachedArtworkByURL(ctx context.Context, sourceURL string) (*entity.CachedArtwork, error) {
@@ -85,7 +81,13 @@ func (s *Service) HideCachedArtworkPicture(ctx context.Context, cachedArt *entit
 // force_undelete republish cannot collide with async search-index delete events.
 func resetCachedArtworkOnDeleteTx(ctx context.Context, repos repo.Repositories, sourceURL string) error {
 	cached, err := repos.CachedArtwork().GetCachedArtworkByURL(ctx, sourceURL)
-	if err != nil || cached == nil {
+	if err != nil {
+		if errors.Is(err, errs.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if cached == nil {
 		return nil
 	}
 	cached.Status = shared.ArtworkStatusCached

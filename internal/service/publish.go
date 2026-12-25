@@ -352,16 +352,33 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 		return nil, oops.Wrapf(err, "claim cached artwork for posting")
 	}
 	if !claimed {
-		if existing, getErr := s.GetArtworkByURL(ctx, sourceURL); getErr == nil && existing != nil {
+		existing, getErr := s.GetArtworkByURL(ctx, sourceURL)
+		if getErr == nil && existing != nil {
 			return nil, &AlreadyExistsError{Artwork: existing}
 		}
+		if getErr != nil && !errors.Is(getErr, errs.ErrRecordNotFound) {
+			return nil, oops.Wrapf(getErr, "check existing artwork before claiming publish lock")
+		}
 		latest, getErr := s.repos.CachedArtwork().GetCachedArtworkByURL(ctx, sourceURL)
-		if getErr == nil && latest != nil && latest.Status == shared.ArtworkStatusPosted {
+		if getErr != nil {
+			if errors.Is(getErr, errs.ErrRecordNotFound) {
+				return nil, errs.ErrArtworkPosting
+			}
+			return nil, oops.Wrapf(getErr, "reload cached artwork status")
+		}
+		if latest != nil && latest.Status == shared.ArtworkStatusPosted {
 			// Artwork was deleted earlier while cached status stayed "posted";
-			// transition posted -> posting atomically in a single CAS UPDATE.
+			// transition posted -> posting atomically iff no artwork row exists in DB.
 			claimed, err = s.repos.CachedArtwork().TryMarkPostingFrom(ctx, sourceURL, shared.ArtworkStatusPosted)
 			if err != nil {
 				return nil, oops.Wrapf(err, "atomic re-claim posted cached artwork")
+			}
+			if !claimed {
+				if existing, recheckErr := s.GetArtworkByURL(ctx, sourceURL); recheckErr == nil && existing != nil {
+					return nil, &AlreadyExistsError{Artwork: existing}
+				} else if recheckErr != nil && !errors.Is(recheckErr, errs.ErrRecordNotFound) {
+					return nil, oops.Wrapf(recheckErr, "recheck existing artwork after claim conflict")
+				}
 			}
 		}
 		if !claimed {
@@ -602,7 +619,9 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 	closeDownloadedPics()
 
 	// Merge storage updates into the full cached artwork without dropping excluded pictures.
-	s.mergeAndSaveCachedArtwork(ctx, sourceURL, work, false)
+	storageSaveCtx, storageSaveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	s.mergeAndSaveCachedArtwork(storageSaveCtx, sourceURL, work, false)
+	storageSaveCancel()
 
 	// Stage: Optional channel broadcast with fingerprint-verified idempotency.
 	if wantChannel {
@@ -625,8 +644,11 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 			work.ChannelPublishFingerprint = fp
 			result.ChannelPosted = true
 			result.ChannelMessages = metas
-			// Persist TelegramInfo + fingerprint immediately so a retry after DB error can reuse these messages.
-			s.mergeAndSaveCachedArtwork(ctx, sourceURL, work, true)
+			// Persist TelegramInfo + fingerprint with a detached timeout context so cancellation
+			// right after channel broadcast cannot drop idempotency metadata.
+			metaSaveCtx, metaSaveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			s.mergeAndSaveCachedArtwork(metaSaveCtx, sourceURL, work, true)
+			metaSaveCancel()
 		}
 	}
 
@@ -1129,6 +1151,51 @@ func (s *Service) mergeAndSaveCachedArtwork(ctx context.Context, sourceURL strin
 	if _, err := s.repos.CachedArtwork().SaveCachedArtwork(ctx, cachedEnt); err != nil {
 		log.Warn("failed to save merged cached artwork", "url", sourceURL, "err", err)
 	}
+}
+
+// MergeCachedArtworkTelegramFileIDs writes Telegram FileIDs returned by a full-artwork send
+// back into CachedArtwork so subsequent sends or publishes can reuse uploaded media.
+func (s *Service) MergeCachedArtworkTelegramFileIDs(ctx context.Context, sourceURL string, botID int64, metas []PublishedMediaMeta) error {
+	if botID == 0 || len(metas) == 0 {
+		return nil
+	}
+	cachedEnt, err := s.repos.CachedArtwork().GetCachedArtworkByURL(ctx, sourceURL)
+	if err != nil {
+		return err
+	}
+	data := cachedEnt.Artwork.Data()
+	if data == nil {
+		return nil
+	}
+	changed := false
+	for _, meta := range metas {
+		if meta.FileID == "" || meta.Index < 0 {
+			continue
+		}
+		switch meta.MediaType {
+		case PublishedMediaTypePhoto:
+			if meta.Index < len(data.Pictures) && data.Pictures[meta.Index] != nil {
+				data.Pictures[meta.Index].TelegramInfo.SetFileID(botID, shared.TelegramMediaTypePhoto, meta.FileID)
+				changed = true
+			}
+		case PublishedMediaTypeUgoira:
+			if meta.Index < len(data.UgoiraMetas) && data.UgoiraMetas[meta.Index] != nil {
+				data.UgoiraMetas[meta.Index].TelegramInfo.SetFileID(botID, shared.TelegramMediaTypeVideo, meta.FileID)
+				changed = true
+			}
+		case PublishedMediaTypeVideo:
+			if meta.Index < len(data.Videos) && data.Videos[meta.Index] != nil {
+				data.Videos[meta.Index].TelegramInfo.SetFileID(botID, shared.TelegramMediaTypeVideo, meta.FileID)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	cachedEnt.Artwork = datatypes.NewJSONType(data)
+	_, err = s.repos.CachedArtwork().SaveCachedArtwork(ctx, cachedEnt)
+	return err
 }
 
 func buildArtworkCreationCommand(awID ouid.OUID, artwork *entity.CachedArtworkData, forceUndelete bool) *command.ArtworkCreation {

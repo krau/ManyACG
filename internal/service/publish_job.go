@@ -135,16 +135,32 @@ func (m *PublishJobManager) Submit(ctx context.Context, req PublishArtworkReques
 		}
 		return existing, true, nil
 	}
-	// Reserve ownership before releasing mutex so KV I/O never runs under the global lock.
+	m.mu.Unlock()
+
+	// Persist the job record BEFORE registering it in inFlight so concurrent callers
+	// seeing the ID in inFlight can always load it from KV immediately without a race.
+	if err := m.store.Set(ctx, publishJobKey(newJob.ID), *newJob, publishJobTTL); err != nil {
+		return nil, false, oops.Wrapf(err, "save publish job")
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = m.store.Delete(context.WithoutCancel(ctx), publishJobKey(newJob.ID))
+		return nil, false, oops.New("publish job manager is shutting down")
+	}
+	if existingID, ok := m.inFlight[sourceURL]; ok {
+		m.mu.Unlock()
+		_ = m.store.Delete(context.WithoutCancel(ctx), publishJobKey(newJob.ID))
+		existing, err := m.Get(ctx, existingID)
+		if err != nil {
+			return nil, false, oops.Wrapf(err, "load in-flight publish job %s", existingID)
+		}
+		return existing, true, nil
+	}
 	m.inFlight[sourceURL] = newJob.ID
 	m.wg.Add(1)
 	m.mu.Unlock()
-
-	if err := m.store.Set(ctx, publishJobKey(newJob.ID), *newJob, publishJobTTL); err != nil {
-		m.clearInFlight(sourceURL, newJob.ID)
-		m.wg.Done()
-		return nil, false, oops.Wrapf(err, "save publish job")
-	}
 
 	go m.runJob(newJob, sourceURL, req)
 	return newJob, false, nil

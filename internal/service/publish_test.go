@@ -512,6 +512,43 @@ func TestPublishArtwork_ChannelIdempotencyFingerprintAndDeleteRotation(t *testin
 	if env.serv.CheckDeletedByURL(ctx, url) {
 		t.Fatal("DeletedRecord should be cleared after successful ForceUndelete")
 	}
+
+	// Verify channel fingerprint reuse path: simulate a retry where channel messages + matching
+	// fingerprint were already persisted in CachedArtwork before DB creation succeeded.
+	cachedEnt, err := env.serv.GetCachedArtworkByURL(ctx, url)
+	if err != nil {
+		t.Fatalf("GetCachedArtworkByURL failed: %v", err)
+	}
+	if err := env.db.DeleteArtworkByID(ctx, res2.Artwork.ID); err != nil {
+		t.Fatalf("raw DB delete artwork failed: %v", err)
+	}
+	// Reset status to cached WITHOUT clearing TelegramInfo/ChannelPublishFingerprint (simulating crash after channel send).
+	if err := env.serv.UpdateCachedArtworkStatusByURL(ctx, url, shared.ArtworkStatusCached); err != nil {
+		t.Fatalf("reset status to cached failed: %v", err)
+	}
+	if cachedEnt.Artwork.Data().ChannelPublishFingerprint == "" {
+		t.Fatal("expected ChannelPublishFingerprint to be persisted after channel publish")
+	}
+	env.pub.publishCalls.Store(0)
+	res3, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{SourceURL: url})
+	if err != nil {
+		t.Fatalf("fingerprint reuse publish failed: %v", err)
+	}
+	if env.pub.publishCalls.Load() != 0 {
+		t.Fatalf("expected 0 channel calls on fingerprint reuse, got %d", env.pub.publishCalls.Load())
+	}
+	if !res3.ChannelPosted || len(res3.ChannelMessages) == 0 {
+		t.Fatalf("expected reused channel messages, got %+v", res3)
+	}
+
+	// Verify M2: TryMarkPostingFrom(posted) MUST NOT claim when artwork row exists in DB.
+	claimed, err := env.db.TryMarkPostingFrom(ctx, url, shared.ArtworkStatusPosted)
+	if err != nil {
+		t.Fatalf("TryMarkPostingFrom error: %v", err)
+	}
+	if claimed {
+		t.Fatal("TryMarkPostingFrom(posted) must not claim when artwork row exists in DB")
+	}
 }
 
 func TestPublishArtwork_DedupRejectDryRunAndOriginalIndex(t *testing.T) {
@@ -546,8 +583,42 @@ func TestPublishArtwork_DedupRejectDryRunAndOriginalIndex(t *testing.T) {
 		t.Fatalf("headless publish failed: %v", err)
 	}
 
-	// Exclude index 0 so cached index 1 becomes published index 0; verify SourcePictureIndex == 1.
-	_, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
+	// Dry-run warn mode detects duplicate without creating DB artwork or claiming posting lock.
+	dryWarn, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
+		SourceURL:             url2,
+		ExcludePictureIndexes: []int{0},
+		SkipChannel:           true,
+		DedupPolicy:           service.DedupPolicyWarn,
+		DryRun:                true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run warn publish failed: %v", err)
+	}
+	if !dryWarn.DryRun || dryWarn.Artwork != nil || len(dryWarn.SimilarPictures) == 0 {
+		t.Fatalf("unexpected dry-run warn result: %+v", dryWarn)
+	}
+	if dryWarn.SimilarPictures[0].SourcePictureIndex != 1 || dryWarn.SimilarPictures[0].PublishedPictureIndex != 0 {
+		t.Fatalf("expected dry-run source_idx=1 published_idx=0, got %+v", dryWarn.SimilarPictures[0])
+	}
+	if _, getErr := env.serv.GetArtworkByURL(ctx, url2); !errors.Is(getErr, errs.ErrRecordNotFound) {
+		t.Fatalf("dry-run should not persist artwork, got err=%v", getErr)
+	}
+
+	// Dry-run reject mode returns DuplicateRejectError before claiming posting lock.
+	_, err = env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
+		SourceURL:             url2,
+		ExcludePictureIndexes: []int{0},
+		SkipChannel:           true,
+		DedupPolicy:           service.DedupPolicyReject,
+		DryRun:                true,
+	})
+	var dryDupErr *service.DuplicateRejectError
+	if !errors.As(err, &dryDupErr) || len(dryDupErr.Hits) == 0 {
+		t.Fatalf("expected dry-run DuplicateRejectError, got %v", err)
+	}
+
+	// Non-dry-run: exclude index 0 so cached index 1 becomes published index 0; verify SourcePictureIndex == 1.
+	_, err = env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
 		SourceURL:             url2,
 		ExcludePictureIndexes: []int{0},
 		SkipChannel:           true,

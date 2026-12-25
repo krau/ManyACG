@@ -49,13 +49,9 @@ func (s *Service) PatchArtwork(ctx context.Context, id ouid.OUID, req ArtworkPat
 	if req.R18 != nil {
 		patchMap["r18"] = *req.R18
 	}
-	if len(patchMap) > 0 {
-		if err := s.repos.Artwork().UpdateArtworkByMap(ctx, id, patchMap); err != nil {
-			return nil, oops.Wrapf(err, "update artwork fields")
-		}
-	}
-
-	if req.Tags != nil || len(req.AddTags) > 0 || len(req.RemoveTags) > 0 {
+	updateTags := req.Tags != nil || len(req.AddTags) > 0 || len(req.RemoveTags) > 0
+	var finalTags []string
+	if updateTags {
 		var baseTags []string
 		if req.Tags != nil {
 			baseTags = append(baseTags, (*req.Tags)...)
@@ -73,7 +69,7 @@ func (s *Service) PatchArtwork(ctx context.Context, id ouid.OUID, req ArtworkPat
 			}
 		}
 		seen := make(map[string]struct{}, len(baseTags))
-		finalTags := make([]string, 0, len(baseTags))
+		finalTags = make([]string, 0, len(baseTags))
 		for _, raw := range baseTags {
 			tag := strings.TrimPrefix(strings.TrimSpace(raw), "#")
 			if tag == "" {
@@ -88,10 +84,25 @@ func (s *Service) PatchArtwork(ctx context.Context, id ouid.OUID, req ArtworkPat
 			seen[tag] = struct{}{}
 			finalTags = append(finalTags, tag)
 		}
-		if err := s.UpdateArtworkTagsByURL(ctx, aw.SourceURL, finalTags); err != nil {
-			return nil, oops.Wrapf(err, "update artwork tags")
-		}
 		captionChanged = true
+	}
+
+	if len(patchMap) > 0 || updateTags {
+		if err := s.repos.Transaction(ctx, func(repos repo.Repositories) error {
+			if len(patchMap) > 0 {
+				if err := repos.Artwork().UpdateArtworkByMap(ctx, id, patchMap); err != nil {
+					return oops.Wrapf(err, "update artwork fields")
+				}
+			}
+			if updateTags {
+				if err := updateArtworkTagsTx(ctx, repos, id, finalTags); err != nil {
+					return oops.Wrapf(err, "update artwork tags")
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
 	}
 
 	updated, err := s.GetArtworkByID(ctx, id)
@@ -139,6 +150,7 @@ func (s *Service) DeleteArtworkWithFiles(ctx context.Context, id ouid.OUID, reco
 }
 
 // DeleteArtworkPictureWithFiles deletes a single picture belonging to artworkID and removes its storage files.
+// When deleting the last picture deletes the whole artwork, all associated media storage files are cleaned up.
 func (s *Service) DeleteArtworkPictureWithFiles(ctx context.Context, artworkID, pictureID ouid.OUID) ([]string, error) {
 	pic, err := s.GetPictureByID(ctx, pictureID)
 	if err != nil {
@@ -147,10 +159,22 @@ func (s *Service) DeleteArtworkPictureWithFiles(ctx context.Context, artworkID, 
 	if pic.ArtworkID != artworkID {
 		return nil, errs.ErrRecordNotFound
 	}
+	aw, err := s.GetArtworkByID(ctx, artworkID)
+	if err != nil {
+		return nil, err
+	}
+	deletesWholeArtwork := len(aw.Pictures) == 1
 	if err := s.DeletePictureByID(ctx, pictureID); err != nil {
 		return nil, err
 	}
 	var warnings []string
+	if deletesWholeArtwork {
+		if err := s.StorageDeleteArtworkFiles(ctx, aw); err != nil {
+			log.Warn("failed to delete artwork storage files after removing last picture", "artwork_id", artworkID, "err", err)
+			warnings = append(warnings, "delete artwork storage files failed")
+		}
+		return warnings, nil
+	}
 	if err := s.StorageDeleteByInfo(ctx, pic.StorageInfo.Data()); err != nil {
 		log.Warn("failed to delete picture storage files", "picture_id", pictureID, "err", err)
 		warnings = append(warnings, "delete picture storage files failed")
@@ -214,6 +238,20 @@ func (s *Service) RefreshArtworkCache(ctx context.Context, rawURL string, clearF
 		info.ClearFileIDs()
 		if err := s.UpdatePictureTelegramInfo(ctx, pic.ID, &info); err != nil {
 			return fmt.Errorf("clear telegram file ids for picture %s: %w", pic.ID.Hex(), err)
+		}
+	}
+	for _, u := range aw.UgoiraMetas {
+		info := u.TelegramInfo.Data()
+		info.ClearFileIDs()
+		if err := s.UpdateUgoiraTelegramInfo(ctx, u.ID, &info); err != nil {
+			return fmt.Errorf("clear telegram file ids for ugoira %s: %w", u.ID.Hex(), err)
+		}
+	}
+	for _, v := range aw.Videos {
+		info := v.TelegramInfo.Data()
+		info.ClearFileIDs()
+		if err := s.UpdateVideoTelegramInfo(ctx, v.ID, &info); err != nil {
+			return fmt.Errorf("clear telegram file ids for video %s: %w", v.ID.Hex(), err)
 		}
 	}
 	return nil

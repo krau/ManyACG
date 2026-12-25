@@ -32,8 +32,9 @@ func (d *DB) TryMarkPosting(ctx context.Context, sourceUrl string) (bool, error)
 }
 
 func (d *DB) TryMarkPostingFrom(ctx context.Context, sourceUrl string, from shared.ArtworkStatus) (bool, error) {
+	artworkExists := d.db.Model(&entity.Artwork{}).Select("1").Where("source_url = ?", sourceUrl)
 	res := d.db.WithContext(ctx).Model(&entity.CachedArtwork{}).
-		Where("source_url = ? AND status = ?", sourceUrl, from).
+		Where("source_url = ? AND status = ? AND NOT EXISTS (?)", sourceUrl, from, artworkExists).
 		Update("status", shared.ArtworkStatusPosting)
 	if res.Error != nil {
 		return false, res.Error
@@ -42,9 +43,10 @@ func (d *DB) TryMarkPostingFrom(ctx context.Context, sourceUrl string, from shar
 }
 
 func (d *DB) RollbackPosting(ctx context.Context, sourceUrl string) error {
+	artworkExists := d.db.Model(&entity.Artwork{}).Select("1").Where("source_url = ?", sourceUrl)
 	return d.db.WithContext(ctx).Model(&entity.CachedArtwork{}).
 		Where("source_url = ? AND status = ?", sourceUrl, shared.ArtworkStatusPosting).
-		Update("status", shared.ArtworkStatusCached).Error
+		Update("status", gorm.Expr("CASE WHEN EXISTS (?) THEN ? ELSE ? END", artworkExists, shared.ArtworkStatusPosted, shared.ArtworkStatusCached)).Error
 }
 
 func (d *DB) UpdateCachedArtworkStatusByURL(ctx context.Context, sourceUrl string, status shared.ArtworkStatus) error {
@@ -52,21 +54,23 @@ func (d *DB) UpdateCachedArtworkStatusByURL(ctx context.Context, sourceUrl strin
 }
 
 func (d *DB) DeleteCachedArtworkIfNotPosting(ctx context.Context, sourceUrl string) error {
-	res := d.db.WithContext(ctx).Where("source_url = ? AND status <> ?", sourceUrl, shared.ArtworkStatusPosting).Delete(&entity.CachedArtwork{})
-	if res.Error != nil {
-		return res.Error
+	for range 3 {
+		res := d.db.WithContext(ctx).Where("source_url = ? AND status <> ?", sourceUrl, shared.ArtworkStatusPosting).Delete(&entity.CachedArtwork{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected > 0 {
+			return nil
+		}
+		existing, err := d.GetCachedArtworkByURL(ctx, sourceUrl)
+		if err != nil {
+			return err
+		}
+		if existing.Status == shared.ArtworkStatusPosting {
+			return errs.ErrArtworkPosting
+		}
 	}
-	if res.RowsAffected > 0 {
-		return nil
-	}
-	existing, err := d.GetCachedArtworkByURL(ctx, sourceUrl)
-	if err != nil {
-		return err
-	}
-	if existing.Status == shared.ArtworkStatusPosting {
-		return errs.ErrArtworkPosting
-	}
-	return gorm.ErrRecordNotFound
+	return errs.ErrArtworkPosting
 }
 
 func (d *DB) DeleteCachedArtworkByURL(ctx context.Context, sourceUrl string) error {

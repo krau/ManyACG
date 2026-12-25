@@ -127,6 +127,10 @@ func (s *Service) ChannelPublisherAvailable() bool {
 	return pub != nil && pub.Available()
 }
 
+func (s *Service) SearchIndexerAvailable() bool {
+	return s.indexer != nil
+}
+
 // Imseek returns the feature search engine (may be nil or disabled).
 func (s *Service) Imseek() imseek.Engine { return s.imseek }
 
