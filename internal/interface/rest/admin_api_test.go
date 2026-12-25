@@ -61,7 +61,7 @@ func TestMain(m *testing.M) {
 type testNamer struct{}
 
 func (testNamer) MatchesSourceURL(text string) (string, bool) {
-	for _, tok := range strings.Fields(text) {
+	for tok := range strings.FieldsSeq(text) {
 		if strings.HasPrefix(tok, "https://pixiv.test/artworks/") {
 			return tok, true
 		}
@@ -117,10 +117,12 @@ type testChannelPub struct {
 	nextID int
 }
 
-func (p *testChannelPub) Available() bool                        { return true }
-func (p *testChannelPub) ChannelID() int64                       { return -100999 }
-func (p *testChannelPub) BotID() int64                           { return 123 }
-func (p *testChannelPub) ChannelMessageURL(messageID int) string { return fmt.Sprintf("https://t.me/c/999/%d", messageID) }
+func (p *testChannelPub) Available() bool  { return true }
+func (p *testChannelPub) ChannelID() int64 { return -100999 }
+func (p *testChannelPub) BotID() int64     { return 123 }
+func (p *testChannelPub) ChannelMessageURL(messageID int) string {
+	return fmt.Sprintf("https://t.me/c/999/%d", messageID)
+}
 func (p *testChannelPub) PublishArtwork(_ context.Context, aw *entity.CachedArtworkData) ([]service.PublishedMediaMeta, error) {
 	out := make([]service.PublishedMediaMeta, 0, len(aw.Pictures))
 	for i := range aw.Pictures {
@@ -145,8 +147,8 @@ func (p *testChannelPub) SendToChat(_ context.Context, chatID int64, _ shared.Ar
 func makePNGBytes(t *testing.T, w, h int, seed byte) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			img.Set(x, y, color.RGBA{R: seed + byte(x*3), G: byte(y * 5), B: byte((x ^ y) * 7), A: 255})
 		}
 	}

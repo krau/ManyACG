@@ -199,15 +199,13 @@ func TestEngineLifecycleAndConcurrency(t *testing.T) {
 	// Concurrent upsert/delete/search safety check under -race.
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 10 {
 				_ = eng.IndexPicture(ctx, redID, artID, redPNG)
 				_, _ = eng.Search(ctx, greenPNG, SearchOpts{Count: 5})
 				_ = eng.DeletePicture(ctx, redID)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

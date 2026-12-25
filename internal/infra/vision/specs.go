@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"sort"
 	"strings"
@@ -62,9 +63,7 @@ func manyACGSpec(cfg runtimecfg.VisionConfig) (modelSpec, error) {
 		}
 	}
 	thresholds := make(map[string]float64, len(cfg.ClassThresholds))
-	for label, threshold := range cfg.ClassThresholds {
-		thresholds[label] = threshold
-	}
+	maps.Copy(thresholds, cfg.ClassThresholds)
 	spec := modelSpec{
 		Detector:        "manyacg",
 		Name:            "yolo26m-class16",

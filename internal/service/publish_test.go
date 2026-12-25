@@ -63,7 +63,7 @@ func TestMain(m *testing.M) {
 type stubNamer struct{}
 
 func (stubNamer) MatchesSourceURL(text string) (string, bool) {
-	for _, tok := range strings.Fields(text) {
+	for tok := range strings.FieldsSeq(text) {
 		if strings.HasPrefix(tok, "https://pixiv.test/artworks/") {
 			return tok, true
 		}
@@ -213,8 +213,8 @@ func (p *stubChannelPublisher) SendToChat(_ context.Context, chatID int64, artwo
 func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			r := uint8((int(c.R) + x*7) % 256)
 			g := uint8((int(c.G) + y*11) % 256)
 			b := uint8((int(c.B) + (x^y)*5) % 256)

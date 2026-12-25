@@ -228,8 +228,8 @@ func ParsePostSelectionArgs(args []string, total int) (excluded []int, reverseR1
 				return 0, 0, fmt.Errorf("%w: 无效的序号范围: %q", errs.ErrInvalidPictureSelection, spec)
 			}
 			aStr, bStr = parts[0], parts[1]
-		} else if idx := strings.IndexByte(spec, '-'); idx >= 0 {
-			aStr, bStr = spec[:idx], spec[idx+1:]
+		} else if before, after, ok := strings.Cut(spec, "-"); ok {
+			aStr, bStr = before, after
 		} else {
 			n, convErr := strconv.Atoi(spec)
 			if convErr != nil {
@@ -274,8 +274,8 @@ func ParsePostSelectionArgs(args []string, total int) (excluded []int, reverseR1
 				excludedMap[total-1] = struct{}{}
 				continue
 			}
-			if strings.HasPrefix(body, "last") {
-				n, convErr := strconv.Atoi(strings.TrimPrefix(body, "last"))
+			if after, ok := strings.CutPrefix(body, "last"); ok {
+				n, convErr := strconv.Atoi(after)
 				if convErr != nil || n <= 0 {
 					return nil, false, fmt.Errorf("%w: 无效的尾图排除参数: %q", errs.ErrInvalidPictureSelection, raw)
 				}
