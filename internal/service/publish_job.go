@@ -42,6 +42,7 @@ type PublishJob struct {
 	DeletedAt         *time.Time           `json:"deleted_at,omitempty" msgpack:"deleted_at,omitempty"`
 	SelectedCount     int                  `json:"selected_count,omitempty" msgpack:"selected_count,omitempty"`
 	TotalCount        int                  `json:"total_count,omitempty" msgpack:"total_count,omitempty"`
+	SelectedIndexes   []int                `json:"selected_indexes,omitempty" msgpack:"selected_indexes,omitempty"`
 	ExcludedIndexes   []int                `json:"excluded_indexes,omitempty" msgpack:"excluded_indexes,omitempty"`
 	PredictedTags     []string             `json:"predicted_tags,omitempty" msgpack:"predicted_tags,omitempty"`
 	ChannelPosted     bool                 `json:"channel_posted,omitempty" msgpack:"channel_posted,omitempty"`
@@ -278,6 +279,7 @@ func (m *PublishJobManager) runJob(initial *PublishJob, sourceURL string, req Pu
 		}
 		job.SelectedCount = res.SelectedCount
 		job.TotalCount = res.TotalCount
+		job.SelectedIndexes = res.SelectedIndexes
 		job.ExcludedIndexes = res.ExcludedIndexes
 		job.PredictedTags = res.PredictedTags
 		job.ChannelPosted = res.ChannelPosted
@@ -289,8 +291,13 @@ func (m *PublishJobManager) runJob(initial *PublishJob, sourceURL string, req Pu
 		job.Status = PublishJobStatusFailed
 		job.ErrorCode = classifyPublishError(err)
 		job.Error = safePublishJobError(err, job.ErrorCode)
+		if se, ok := errors.AsType[*PublishStageError](err); ok && se.Stage != "" {
+			job.Stage = se.Stage
+		}
 		if job.ErrorCode == "publish_failed" {
 			log.Error("async publish job failed", "job_id", job.ID, "url", sourceURL, "err", err)
+		} else if se, ok := errors.AsType[*PublishStageError](err); ok {
+			log.Warn("async publish job stage failed", "job_id", job.ID, "url", sourceURL, "stage", se.Stage, "code", se.Code, "err", se.Cause)
 		}
 		if ae, ok := errors.AsType[*AlreadyExistsError](err); ok && ae.Artwork != nil {
 			job.ExistingArtworkID = ae.Artwork.ID.Hex()
@@ -311,6 +318,9 @@ func (m *PublishJobManager) runJob(initial *PublishJob, sourceURL string, req Pu
 }
 
 func classifyPublishError(err error) string {
+	if se, ok := errors.AsType[*PublishStageError](err); ok && se.Code != "" {
+		return se.Code
+	}
 	switch {
 	case errors.Is(err, errs.ErrArtworkAlreadyExist):
 		return "already_exists"
@@ -336,6 +346,9 @@ func classifyPublishError(err error) string {
 }
 
 func safePublishJobError(err error, code string) string {
+	if se, ok := errors.AsType[*PublishStageError](err); ok && se.Message != "" {
+		return se.Message
+	}
 	switch code {
 	case "already_exists":
 		return "artwork already exists"

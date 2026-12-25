@@ -353,7 +353,7 @@ func ResolvePictureSelection(
 		return nil, false, fmt.Errorf("%w: include_pictures and exclude_pictures are mutually exclusive", errs.ErrInvalidPictureSelection)
 	}
 	if hasExpr && (hasInclude || hasExclude) {
-		return nil, false, fmt.Errorf("%w: selection_expr cannot be combined with include_pictures or exclude_pictures", errs.ErrInvalidPictureSelection)
+		return nil, false, fmt.Errorf("%w: selection_expr (1-based Telegram /post syntax) cannot be combined with include_pictures or exclude_pictures (0-based)", errs.ErrInvalidPictureSelection)
 	}
 
 	if hasExpr {

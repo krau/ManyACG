@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -142,17 +143,77 @@ type SimilarPictureHit struct {
 }
 
 type PublishArtworkResult struct {
-	Artwork         *entity.Artwork
-	SourceURL       string
-	SelectedCount   int
-	TotalCount      int
-	ExcludedIndexes []int
-	PredictedTags   []string
-	ChannelPosted   bool
-	ChannelMessages []PublishedMediaMeta
-	SimilarPictures []SimilarPictureHit
-	Warnings        []string
-	DryRun          bool
+	Artwork           *entity.Artwork
+	SourceURL         string
+	SelectedCount     int
+	TotalCount        int
+	SelectedIndexes   []int // 0-based selected indexes in the original cached artwork
+	ExcludedIndexes   []int // 0-based excluded indexes in the original cached artwork
+	PredictedTags     []string
+	ChannelPosted     bool
+	ChannelMessages   []PublishedMediaMeta
+	SimilarPictures   []SimilarPictureHit
+	Warnings          []string
+	DryRun            bool
+	PublishStatus     string // "unposted", "posted", "deleted", "posting"
+	WouldConflict     bool   // true in dry_run when a real publish would be rejected with 409
+	ConflictCode      string // "already_exists", "deleted", "already_posting", "duplicate_rejected"
+	ExistingArtworkID string
+	DeletedAt         *time.Time
+}
+
+// PublishStageError wraps an upstream/pipeline stage failure with a machine-readable code
+// and a sanitized message safe to return to authenticated admin callers and async job polls.
+type PublishStageError struct {
+	Stage   PublishStage
+	Code    string
+	Message string
+	Cause   error
+}
+
+func (e *PublishStageError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Cause != nil {
+		return e.Cause.Error()
+	}
+	return e.Code
+}
+
+func (e *PublishStageError) Unwrap() error { return e.Cause }
+
+var telegramTokenPattern = regexp.MustCompile(`bot\d+:[A-Za-z0-9_-]+`)
+
+// SanitizeUpstreamError returns a concise, single-line error message with any Telegram bot tokens redacted.
+func SanitizeUpstreamError(prefix string, err error) string {
+	if err == nil {
+		return prefix
+	}
+	raw := strings.TrimSpace(err.Error())
+	raw = strings.ReplaceAll(raw, "\r", " ")
+	raw = strings.ReplaceAll(raw, "\n", " ")
+	raw = telegramTokenPattern.ReplaceAllString(raw, "bot<redacted>")
+	const maxLen = 400
+	if runes := []rune(raw); len(runes) > maxLen {
+		raw = string(runes[:maxLen]) + "..."
+	}
+	if prefix == "" {
+		return raw
+	}
+	if raw == "" {
+		return prefix
+	}
+	return prefix + ": " + raw
+}
+
+func newPublishStageError(stage PublishStage, code, prefix string, cause error) error {
+	return &PublishStageError{
+		Stage:   stage,
+		Code:    code,
+		Message: SanitizeUpstreamError(prefix, cause),
+		Cause:   cause,
+	}
 }
 
 type AlreadyExistsError struct {
@@ -232,17 +293,19 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 		minScore = DefaultDedupMinScore
 	}
 
-	// Fast pre-checks before fetching.
-	if existing, err := s.GetArtworkByURL(ctx, sourceURL); err == nil && existing != nil {
-		return nil, &AlreadyExistsError{Artwork: existing}
-	} else if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
-		return nil, oops.Wrapf(err, "check existing artwork")
-	}
-	if !req.ForceUndelete {
-		if delRec, err := s.GetDeletedByURL(ctx, sourceURL); err == nil && delRec != nil {
-			return nil, &DeletedArtworkError{Record: delRec}
+	// Fast pre-checks before fetching (skipped for dry_run so callers can still preview selection and dedup).
+	if !req.DryRun {
+		if existing, err := s.GetArtworkByURL(ctx, sourceURL); err == nil && existing != nil {
+			return nil, &AlreadyExistsError{Artwork: existing}
 		} else if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
-			return nil, oops.Wrapf(err, "check deleted artwork")
+			return nil, oops.Wrapf(err, "check existing artwork")
+		}
+		if !req.ForceUndelete {
+			if delRec, err := s.GetDeletedByURL(ctx, sourceURL); err == nil && delRec != nil {
+				return nil, &DeletedArtworkError{Record: delRec}
+			} else if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
+				return nil, oops.Wrapf(err, "check deleted artwork")
+			}
 		}
 	}
 
@@ -250,21 +313,30 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 	req.Hooks.stage(PublishStageFetching, "正在获取作品信息...")
 	cachedEnt, err := s.GetOrFetchCachedArtwork(ctx, sourceURL)
 	if err != nil {
-		return nil, oops.Wrapf(err, "fetch cached artwork")
+		return nil, newPublishStageError(PublishStageFetching, "source_fetch_failed", "fetch artwork from source failed", err)
 	}
 	sourceURL = cachedEnt.SourceURL
 
-	// Re-check with canonicalized source URL from fetcher.
-	if existing, err := s.GetArtworkByURL(ctx, sourceURL); err == nil && existing != nil {
-		return nil, &AlreadyExistsError{Artwork: existing}
-	} else if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
-		return nil, oops.Wrapf(err, "check existing artwork by canonical url")
+	// Check current DB status with the canonicalized source URL.
+	existingArtwork, existingErr := s.GetArtworkByURL(ctx, sourceURL)
+	if existingErr != nil && !errors.Is(existingErr, errs.ErrRecordNotFound) {
+		return nil, oops.Wrapf(existingErr, "check existing artwork by canonical url")
 	}
-	if !req.ForceUndelete {
-		if delRec, err := s.GetDeletedByURL(ctx, sourceURL); err == nil && delRec != nil {
-			return nil, &DeletedArtworkError{Record: delRec}
-		} else if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
-			return nil, oops.Wrapf(err, "check deleted artwork by canonical url")
+	var deletedRecord *entity.DeletedRecord
+	if existingArtwork == nil {
+		delRec, delErr := s.GetDeletedByURL(ctx, sourceURL)
+		if delErr != nil && !errors.Is(delErr, errs.ErrRecordNotFound) {
+			return nil, oops.Wrapf(delErr, "check deleted artwork by canonical url")
+		}
+		deletedRecord = delRec
+	}
+
+	if !req.DryRun {
+		if existingArtwork != nil {
+			return nil, &AlreadyExistsError{Artwork: existingArtwork}
+		}
+		if !req.ForceUndelete && deletedRecord != nil {
+			return nil, &DeletedArtworkError{Record: deletedRecord}
 		}
 	}
 
@@ -288,11 +360,13 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 
 	exclMap := excludedSet(excluded, totalPics)
 	origPicIndexes := make([]uint, 0, totalPics-len(exclMap))
+	selectedIndexes := make([]int, 0, totalPics-len(exclMap))
 	for i := range origData.Pictures {
 		if _, skip := exclMap[i]; skip {
 			continue
 		}
 		origPicIndexes = append(origPicIndexes, uint(i))
+		selectedIndexes = append(selectedIndexes, i)
 	}
 
 	work := cloneCachedArtworkData(origData)
@@ -312,7 +386,7 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 	// Check channel publisher availability.
 	pub := s.ChannelPublisher()
 	wantChannel := !req.SkipChannel
-	if wantChannel && (pub == nil || !pub.Available()) {
+	if !req.DryRun && wantChannel && (pub == nil || !pub.Available()) {
 		return nil, errs.ErrChannelUnavailable
 	}
 
@@ -320,12 +394,37 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 		SourceURL:       sourceURL,
 		SelectedCount:   len(work.Pictures),
 		TotalCount:      totalPics,
+		SelectedIndexes: selectedIndexes,
 		ExcludedIndexes: excluded,
 		DryRun:          req.DryRun,
+		PublishStatus:   "unposted",
 	}
 
-	// Dry-run stops before claiming posting state or writing storage/channel/DB.
+	// Dry-run stops before claiming posting state or writing storage/channel/DB,
+	// and reports status/conflicts without aborting preview.
 	if req.DryRun {
+		switch {
+		case existingArtwork != nil:
+			result.PublishStatus = "posted"
+			result.ExistingArtworkID = existingArtwork.ID.Hex()
+			result.WouldConflict = true
+			result.ConflictCode = "already_exists"
+		case cachedEnt.Status == shared.ArtworkStatusPosting:
+			result.PublishStatus = "posting"
+			result.WouldConflict = true
+			result.ConflictCode = "already_posting"
+		case deletedRecord != nil:
+			result.PublishStatus = "deleted"
+			delTime := deletedRecord.DeletedAt.UTC()
+			result.DeletedAt = &delTime
+			if !req.ForceUndelete {
+				result.WouldConflict = true
+				result.ConflictCode = "deleted"
+			}
+		}
+		if wantChannel && (pub == nil || !pub.Available()) {
+			result.Warnings = append(result.Warnings, "telegram channel publisher is not available; set skip_channel=true for real publish")
+		}
 		if policy != DedupPolicyIgnore && len(work.Pictures) > 0 {
 			req.Hooks.stage(PublishStageDeduping, "正在预检重复图片...")
 			hits, warn := s.dedupCachedPictures(ctx, work.Pictures, origPicIndexes, sourceURL, pub, minScore, 20)
@@ -333,8 +432,9 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 			if len(warn) > 0 {
 				result.Warnings = append(result.Warnings, warn...)
 			}
-			if policy == DedupPolicyReject && len(hits) > 0 {
-				return result, &DuplicateRejectError{Hits: hits}
+			if policy == DedupPolicyReject && len(hits) > 0 && !result.WouldConflict {
+				result.WouldConflict = true
+				result.ConflictCode = "duplicate_rejected"
 			}
 		}
 		return result, nil
@@ -417,7 +517,7 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 	for i, pic := range work.Pictures {
 		file, img, dlErr := s.DownloadAndDecodePicture(ctx, pic.Original)
 		if dlErr != nil {
-			return nil, oops.Wrapf(dlErr, "failed to load picture %d", i)
+			return nil, newPublishStageError(PublishStageStoring, "media_load_failed", fmt.Sprintf("load picture %d failed", i), dlErr)
 		}
 		picClosers = append(picClosers, file.Close)
 
@@ -500,7 +600,7 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 		filename := fmt.Sprintf("%s%s", strutil.MD5Hash(pic.Original), downloadedPics[i].ext)
 		info, err := s.StorageSaveAllSize(ctx, downloadedPics[i].path, fmt.Sprintf("/%s/%s", work.SourceType, work.Artist.UID), filename)
 		if err != nil {
-			return nil, oops.Wrapf(err, "failed to save picture %d", i)
+			return nil, newPublishStageError(PublishStageStoring, "storage_failed", fmt.Sprintf("save picture %d to storage failed", i), err)
 		}
 		if info != nil {
 			pic.StorageInfo = *info
@@ -511,13 +611,13 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 			origZip := ugoira.MetaData.OriginalZip
 			file, err := s.DownloadOriginFile(ctx, origZip)
 			if err != nil {
-				return oops.Wrapf(err, "failed to download ugoira original zip")
+				return newPublishStageError(PublishStageStoring, "media_download_failed", "download ugoira zip failed", err)
 			}
 			defer file.Close()
 			filename := fmt.Sprintf("%s.zip", strutil.MD5Hash(origZip))
 			info, err := s.StorageSaveOriginal(ctx, file, fmt.Sprintf("/%s/%s/ugoira", work.SourceType, work.Artist.UID), filename)
 			if err != nil {
-				return oops.Wrapf(err, "failed to save ugoira original zip")
+				return newPublishStageError(PublishStageStoring, "storage_failed", "save ugoira zip to storage failed", err)
 			}
 			ugoira.OriginalStorage = *info
 			return nil
@@ -529,7 +629,7 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 		if err := func() error {
 			file, err := s.DownloadOriginFile(ctx, video.URL)
 			if err != nil {
-				return oops.Wrapf(err, "failed to download video")
+				return newPublishStageError(PublishStageStoring, "media_download_failed", "download video failed", err)
 			}
 			defer file.Close()
 			ext, err := strutil.GetFileExtFromURL(video.URL)
@@ -543,7 +643,7 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 			filename := fmt.Sprintf("%s%s", strutil.MD5Hash(video.URL), ext)
 			info, err := s.StorageSaveOriginal(ctx, file, fmt.Sprintf("/%s/%s/video", work.SourceType, work.Artist.UID), filename)
 			if err != nil {
-				return oops.Wrapf(err, "failed to save video")
+				return newPublishStageError(PublishStageStoring, "storage_failed", "save video to storage failed", err)
 			}
 			if info != nil {
 				video.OriginalStorage = *info
@@ -635,10 +735,10 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 		} else {
 			metas, err := pub.PublishArtwork(ctx, work)
 			if err != nil {
-				return nil, oops.Wrapf(err, "publish artwork to channel")
+				return nil, newPublishStageError(PublishStageChannelPosting, "channel_publish_failed", "publish artwork to channel failed", err)
 			}
 			if len(metas) == 0 {
-				return nil, oops.New("channel publisher returned no messages")
+				return nil, newPublishStageError(PublishStageChannelPosting, "channel_publish_failed", "channel publisher returned no messages", nil)
 			}
 			applyPublishedMediaMeta(work, pub.BotID(), metas)
 			work.ChannelPublishFingerprint = fp
@@ -671,6 +771,7 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 		createdEnt = ent
 	}
 	result.Artwork = createdEnt
+	result.PublishStatus = "posted"
 
 	// Stage: Recaption channel message with canonical artwork ID and resolved tags.
 	if result.ChannelPosted && pub != nil && pub.Available() {

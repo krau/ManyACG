@@ -583,6 +583,22 @@ func TestPublishArtwork_DedupRejectDryRunAndOriginalIndex(t *testing.T) {
 		t.Fatalf("headless publish failed: %v", err)
 	}
 
+	// Dry-run on an already-posted artwork returns preview + would_conflict=true instead of aborting.
+	dryPosted, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
+		SourceURL:   url1,
+		SkipChannel: true,
+		DryRun:      true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run on already-posted artwork should not error, got %v", err)
+	}
+	if !dryPosted.DryRun || dryPosted.PublishStatus != "posted" || !dryPosted.WouldConflict || dryPosted.ConflictCode != "already_exists" || dryPosted.ExistingArtworkID == "" {
+		t.Fatalf("unexpected dry-run posted result: %+v", dryPosted)
+	}
+	if len(dryPosted.SelectedIndexes) != 1 || dryPosted.SelectedIndexes[0] != 0 {
+		t.Fatalf("expected SelectedIndexes=[0], got %v", dryPosted.SelectedIndexes)
+	}
+
 	// Dry-run warn mode detects duplicate without creating DB artwork or claiming posting lock.
 	dryWarn, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
 		SourceURL:             url2,
@@ -594,8 +610,11 @@ func TestPublishArtwork_DedupRejectDryRunAndOriginalIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry-run warn publish failed: %v", err)
 	}
-	if !dryWarn.DryRun || dryWarn.Artwork != nil || len(dryWarn.SimilarPictures) == 0 {
+	if !dryWarn.DryRun || dryWarn.Artwork != nil || len(dryWarn.SimilarPictures) == 0 || dryWarn.WouldConflict {
 		t.Fatalf("unexpected dry-run warn result: %+v", dryWarn)
+	}
+	if len(dryWarn.SelectedIndexes) != 1 || dryWarn.SelectedIndexes[0] != 1 {
+		t.Fatalf("expected dry-run SelectedIndexes=[1], got %v", dryWarn.SelectedIndexes)
 	}
 	if dryWarn.SimilarPictures[0].SourcePictureIndex != 1 || dryWarn.SimilarPictures[0].PublishedPictureIndex != 0 {
 		t.Fatalf("expected dry-run source_idx=1 published_idx=0, got %+v", dryWarn.SimilarPictures[0])
@@ -604,17 +623,19 @@ func TestPublishArtwork_DedupRejectDryRunAndOriginalIndex(t *testing.T) {
 		t.Fatalf("dry-run should not persist artwork, got err=%v", getErr)
 	}
 
-	// Dry-run reject mode returns DuplicateRejectError before claiming posting lock.
-	_, err = env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
+	// Dry-run reject mode reports would_conflict=true + conflict_code=duplicate_rejected without aborting preview.
+	dryReject, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
 		SourceURL:             url2,
 		ExcludePictureIndexes: []int{0},
 		SkipChannel:           true,
 		DedupPolicy:           service.DedupPolicyReject,
 		DryRun:                true,
 	})
-	var dryDupErr *service.DuplicateRejectError
-	if !errors.As(err, &dryDupErr) || len(dryDupErr.Hits) == 0 {
-		t.Fatalf("expected dry-run DuplicateRejectError, got %v", err)
+	if err != nil {
+		t.Fatalf("dry-run reject should return preview result instead of error, got %v", err)
+	}
+	if !dryReject.WouldConflict || dryReject.ConflictCode != "duplicate_rejected" || len(dryReject.SimilarPictures) == 0 {
+		t.Fatalf("unexpected dry-run reject result: %+v", dryReject)
 	}
 
 	// Non-dry-run: exclude index 0 so cached index 1 becomes published index 0; verify SourcePictureIndex == 1.
@@ -677,5 +698,47 @@ func TestPublishJobManager_DeterministicDedupAndShutdown(t *testing.T) {
 	mgr.Shutdown(2 * time.Second)
 	if _, _, err := mgr.Submit(ctx, service.PublishArtworkRequest{SourceURL: url}); err == nil {
 		t.Fatal("expected Submit after Shutdown to fail")
+	}
+}
+
+func TestPublishStageErrorSanitizationAndJobFailureDetails(t *testing.T) {
+	redacted := service.SanitizeUpstreamError("publish failed", errors.New(`POST https://api.telegram.org/bot123456:ABC_secret-token/sendMediaGroup: 400 "Bad Request: chat not found"`))
+	if strings.Contains(redacted, "ABC_secret-token") {
+		t.Fatalf("expected bot token to be redacted, got %q", redacted)
+	}
+	if !strings.Contains(redacted, "chat not found") {
+		t.Fatalf("expected upstream reason to be preserved, got %q", redacted)
+	}
+
+	env := newTestPublishEnv(t)
+	ctx := context.Background()
+	url := "https://pixiv.test/artworks/3002"
+	env.fetcher.artworks[url] = &dto.FetchedArtwork{
+		Title:      "Channel Fail Job",
+		SourceType: shared.SourceTypePixiv,
+		SourceURL:  url,
+		Artist:     &dto.FetchedArtist{Name: "ArtistFail", UID: "uf"},
+		Pictures:   []*dto.FetchedPicture{{Index: 0, Width: 64, Height: 64, Original: env.imgSrv.URL + "/a.png"}},
+	}
+	env.pub.failPublish.Store(true)
+
+	mgr := service.NewPublishJobManager(env.serv, env.kv)
+	defer mgr.Shutdown(2 * time.Second)
+
+	job, _, err := mgr.Submit(ctx, service.PublishArtworkRequest{SourceURL: url})
+	if err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	mgr.Wait(5 * time.Second)
+
+	got, err := mgr.Get(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("get failed: %v", err)
+	}
+	if got.Status != service.PublishJobStatusFailed || got.ErrorCode != "channel_publish_failed" || got.Stage != service.PublishStageChannelPosting {
+		t.Fatalf("expected channel_publish_failed at channel_posting stage, got %+v", got)
+	}
+	if !strings.Contains(got.Error, "simulated telegram failure") {
+		t.Fatalf("expected actionable channel error in job.Error, got %q", got.Error)
 	}
 }
