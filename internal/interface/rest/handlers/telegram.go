@@ -122,7 +122,12 @@ func HandleSendtoChatByTelegramBot(ctx fiber.Ctx) error {
 
 	metas, err := pub.SendToChat(ctx.Context(), req.ChatID, sendTarget)
 	if err != nil {
-		return err
+		log.Warn("telegram sendto failed", "chat_id", req.ChatID, "url", cached.GetSourceURL(), "err", err)
+		return common.NewErrorWithData(
+			fiber.StatusBadGateway,
+			service.SanitizeUpstreamError("telegram send failed", err),
+			map[string]any{"code": "telegram_api_failed"},
+		)
 	}
 	if !partial {
 		if err := serv.MergeCachedArtworkTelegramFileIDs(ctx.Context(), cached.GetSourceURL(), pub.BotID(), metas); err != nil {

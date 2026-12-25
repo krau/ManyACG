@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -114,7 +115,8 @@ func (s *testStorage) Delete(_ context.Context, detail shared.StorageDetail) err
 }
 
 type testChannelPub struct {
-	nextID int
+	nextID     int
+	publishErr error
 }
 
 func (p *testChannelPub) Available() bool  { return true }
@@ -124,6 +126,9 @@ func (p *testChannelPub) ChannelMessageURL(messageID int) string {
 	return fmt.Sprintf("https://t.me/c/999/%d", messageID)
 }
 func (p *testChannelPub) PublishArtwork(_ context.Context, aw *entity.CachedArtworkData) ([]service.PublishedMediaMeta, error) {
+	if p.publishErr != nil {
+		return nil, p.publishErr
+	}
 	out := make([]service.PublishedMediaMeta, 0, len(aw.Pictures))
 	for i := range aw.Pictures {
 		p.nextID++
@@ -400,6 +405,17 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 		t.Fatalf("expected 403 for refresh=true with fetch-only key, got %d", resp.StatusCode)
 	}
 
+	// 1b. Admin fetch is POST-only (GET returns 405).
+	getFetchReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/artworks/fetch?url="+url1, nil)
+	getFetchReq.Header.Set("X-API-KEY", "key_sudo")
+	getFetchResp, err := adminApp.Test(getFetchReq)
+	if err != nil {
+		t.Fatalf("GET admin fetch request failed: %v", err)
+	}
+	if getFetchResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 Method Not Allowed for GET /api/v1/admin/artworks/fetch, got %d", getFetchResp.StatusCode)
+	}
+
 	// 2. Valid fetch via Bearer auth succeeds and returns preview_path + suspicious_promo.
 	resp, body := doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/fetch", "key_fetch_only", true, map[string]any{"url": url1})
 	if resp.StatusCode != http.StatusOK {
@@ -495,6 +511,49 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 already_exists on duplicate publish, got %d: %v", resp.StatusCode, body)
 	}
+
+	// 6b. Dry-run on already-posted artwork returns 200 preview with would_conflict=true and selected_indexes.
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
+		"source_url":         url1,
+		"auto_exclude_promo": true,
+		"dry_run":            true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on dry_run of existing artwork, got %d: %v", resp.StatusCode, body)
+	}
+	dryData := body["data"].(map[string]any)
+	if dryData["publish_status"] != "posted" || dryData["would_conflict"] != true || dryData["conflict_code"] != "already_exists" {
+		t.Fatalf("unexpected dry_run conflict preview: %v", dryData)
+	}
+	if selIdx, ok := dryData["selected_indexes"].([]any); !ok || len(selIdx) != 1 || int(selIdx[0].(float64)) != 0 {
+		t.Fatalf("expected selected_indexes=[0], got %v", dryData["selected_indexes"])
+	}
+
+	// 6c. Upstream Telegram failure returns 502 with actionable error message and stage/code.
+	urlFail := "https://pixiv.test/artworks/5003"
+	suite.fetcher.artworks[urlFail] = &dto.FetchedArtwork{
+		Title:      "Channel Error Artwork",
+		SourceType: shared.SourceTypePixiv,
+		SourceURL:  urlFail,
+		Artist:     &dto.FetchedArtist{Name: "APIArtist", UID: "aa1"},
+		Pictures:   []*dto.FetchedPicture{{Index: 0, Width: 48, Height: 48, Original: suite.imgSrv.URL + "/a.png"}},
+	}
+	suite.serv.SetChannelPublisher(&testChannelPub{
+		publishErr: errors.New(`telego: sendMediaGroup: api: 400 "Bad Request: chat not found"`),
+	})
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
+		"source_url": urlFail,
+	})
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on upstream telegram failure, got %d: %v", resp.StatusCode, body)
+	}
+	if !strings.Contains(body["message"].(string), "chat not found") {
+		t.Fatalf("expected actionable telegram error message, got %v", body)
+	}
+	if errData, ok := body["data"].(map[string]any); !ok || errData["code"] != "channel_publish_failed" || errData["stage"] != "channel_posting" {
+		t.Fatalf("unexpected error data: %v", body)
+	}
+	suite.serv.SetChannelPublisher(&testChannelPub{})
 
 	resp, _ = doJSON(adminApp, http.MethodPatch, "/api/v1/admin/artworks/"+artworkID, "key_sudo", false, map[string]any{"title": "Updated"})
 	if resp.StatusCode != http.StatusOK {

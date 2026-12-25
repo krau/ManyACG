@@ -10,6 +10,7 @@ import (
 	"github.com/krau/ManyACG/internal/interface/rest/common"
 	"github.com/krau/ManyACG/internal/service"
 	"github.com/krau/ManyACG/internal/shared/errs"
+	"github.com/krau/ManyACG/pkg/log"
 	"github.com/unvgo/ouid"
 )
 
@@ -225,8 +226,15 @@ func HandleRecaptionArtwork(ctx fiber.Ctx) error {
 			return common.NewError(fiber.StatusServiceUnavailable, "telegram channel publisher is not available")
 		case errors.Is(err, errs.ErrArtworkNotInChannel):
 			return common.NewError(fiber.StatusConflict, "artwork has not been posted to channel")
-		default:
+		case errors.Is(err, errs.ErrRecordNotFound):
 			return err
+		default:
+			log.Warn("recaption channel message failed", "artwork_id", id.Hex(), "err", err)
+			return common.NewErrorWithData(
+				fiber.StatusBadGateway,
+				service.SanitizeUpstreamError("recaption channel message failed", err),
+				map[string]any{"code": "telegram_api_failed"},
+			)
 		}
 	}
 	return ctx.JSON(common.NewSuccess(map[string]any{

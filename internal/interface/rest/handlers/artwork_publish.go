@@ -25,6 +25,7 @@ import (
 	"github.com/krau/ManyACG/internal/interface/rest/common"
 	"github.com/krau/ManyACG/internal/service"
 	"github.com/krau/ManyACG/internal/shared/errs"
+	"github.com/krau/ManyACG/pkg/log"
 	"github.com/unvgo/ouid"
 	_ "golang.org/x/image/webp"
 )
@@ -378,17 +379,23 @@ type RequestPublishArtwork struct {
 }
 
 type ResponsePublishArtwork struct {
-	Artwork         *ResponseArtworkItem         `json:"artwork,omitempty"`
-	SourceURL       string                       `json:"source_url"`
-	SelectedCount   int                          `json:"selected_count"`
-	TotalCount      int                          `json:"total_count"`
-	ExcludedIndexes []int                        `json:"excluded_indexes,omitempty"`
-	PredictedTags   []string                     `json:"predicted_tags,omitempty"`
-	ChannelPosted   bool                         `json:"channel_posted"`
-	ChannelMessages []service.PublishedMediaMeta `json:"channel_messages,omitempty"`
-	SimilarPictures []service.SimilarPictureHit  `json:"similar_pictures,omitempty"`
-	Warnings        []string                     `json:"warnings,omitempty"`
-	DryRun          bool                         `json:"dry_run,omitempty"`
+	Artwork           *ResponseArtworkItem         `json:"artwork,omitempty"`
+	SourceURL         string                       `json:"source_url"`
+	PublishStatus     string                       `json:"publish_status,omitempty"`
+	WouldConflict     bool                         `json:"would_conflict,omitempty"`
+	ConflictCode      string                       `json:"conflict_code,omitempty"`
+	ExistingArtworkID string                       `json:"existing_artwork_id,omitempty"`
+	DeletedAt         string                       `json:"deleted_at,omitempty"`
+	SelectedCount     int                          `json:"selected_count"`
+	TotalCount        int                          `json:"total_count"`
+	SelectedIndexes   []int                        `json:"selected_indexes,omitempty"`
+	ExcludedIndexes   []int                        `json:"excluded_indexes,omitempty"`
+	PredictedTags     []string                     `json:"predicted_tags,omitempty"`
+	ChannelPosted     bool                         `json:"channel_posted"`
+	ChannelMessages   []service.PublishedMediaMeta `json:"channel_messages,omitempty"`
+	SimilarPictures   []service.SimilarPictureHit  `json:"similar_pictures,omitempty"`
+	Warnings          []string                     `json:"warnings,omitempty"`
+	DryRun            bool                         `json:"dry_run,omitempty"`
 }
 
 type ResponsePublishJobSubmitted struct {
@@ -425,7 +432,7 @@ func HandlePublishArtwork(ctx fiber.Ctx) error {
 		return common.NewError(fiber.StatusBadRequest, "include_pictures and exclude_pictures are mutually exclusive")
 	}
 	if strings.TrimSpace(req.SelectionExpr) != "" && (len(req.IncludePictures) > 0 || len(req.ExcludePictures) > 0) {
-		return common.NewError(fiber.StatusBadRequest, "selection_expr cannot be combined with include_pictures or exclude_pictures")
+		return common.NewError(fiber.StatusBadRequest, "selection_expr (1-based Telegram /post syntax) cannot be combined with include_pictures or exclude_pictures (0-based)")
 	}
 
 	addTags := append([]string{}, req.AddTags...)
@@ -455,8 +462,8 @@ func HandlePublishArtwork(ctx fiber.Ctx) error {
 		DryRun:                req.DryRun,
 	}
 
-	// Validate channel availability upfront before consuming quota or queuing async jobs.
-	if !publishReq.SkipChannel && !serv.ChannelPublisherAvailable() {
+	// Validate channel availability upfront before consuming quota or queuing real publish jobs.
+	if !publishReq.DryRun && !publishReq.SkipChannel && !serv.ChannelPublisherAvailable() {
 		return common.NewError(fiber.StatusServiceUnavailable, "telegram channel publisher is not available; enable telegram bot or set skip_channel=true")
 	}
 
@@ -508,16 +515,24 @@ func HandlePublishArtwork(ctx fiber.Ctx) error {
 	}
 
 	resp := &ResponsePublishArtwork{
-		SourceURL:       res.SourceURL,
-		SelectedCount:   res.SelectedCount,
-		TotalCount:      res.TotalCount,
-		ExcludedIndexes: res.ExcludedIndexes,
-		PredictedTags:   res.PredictedTags,
-		ChannelPosted:   res.ChannelPosted,
-		ChannelMessages: res.ChannelMessages,
-		SimilarPictures: res.SimilarPictures,
-		Warnings:        res.Warnings,
-		DryRun:          res.DryRun,
+		SourceURL:         res.SourceURL,
+		PublishStatus:     res.PublishStatus,
+		WouldConflict:     res.WouldConflict,
+		ConflictCode:      res.ConflictCode,
+		ExistingArtworkID: res.ExistingArtworkID,
+		SelectedCount:     res.SelectedCount,
+		TotalCount:        res.TotalCount,
+		SelectedIndexes:   res.SelectedIndexes,
+		ExcludedIndexes:   res.ExcludedIndexes,
+		PredictedTags:     res.PredictedTags,
+		ChannelPosted:     res.ChannelPosted,
+		ChannelMessages:   res.ChannelMessages,
+		SimilarPictures:   res.SimilarPictures,
+		Warnings:          res.Warnings,
+		DryRun:            res.DryRun,
+	}
+	if res.DeletedAt != nil {
+		resp.DeletedAt = res.DeletedAt.UTC().Format(time.RFC3339)
 	}
 	if res.Artwork != nil {
 		resp.Artwork = artworkResponseFromEntity(ctx, res.Artwork, cfg, serv, false)
@@ -548,6 +563,13 @@ func HandleGetPublishJob(ctx fiber.Ctx) error {
 }
 
 func mapPublishError(err error) error {
+	if se, ok := errors.AsType[*service.PublishStageError](err); ok {
+		log.Warn("publish stage failed", "stage", se.Stage, "code", se.Code, "err", se.Cause)
+		return common.NewErrorWithData(fiber.StatusBadGateway, se.Message, map[string]any{
+			"code":  se.Code,
+			"stage": se.Stage,
+		})
+	}
 	if ae, ok := errors.AsType[*service.AlreadyExistsError](err); ok {
 		data := map[string]any{"code": "already_exists"}
 		if ae.Artwork != nil {

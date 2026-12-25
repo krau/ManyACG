@@ -60,7 +60,6 @@ func Register(router fiber.Router, cfg runtimecfg.RestConfig, app runtimecfg.App
 // RegisterAdmin mounts all programmatic admin/write endpoints under the given router (typically /api/v1/admin).
 func RegisterAdmin(admin fiber.Router, cfg runtimecfg.RestConfig, hasTelegramBot bool) {
 	artworks := admin.Group("/artworks")
-	artworks.Get("/fetch", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleFetchArtwork)
 	artworks.Post("/fetch", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleFetchArtwork)
 	artworks.Get("/cache/:cache_id/picture/:index", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleGetCachedArtworkPicture)
 	artworks.Delete("/cache", common.RequireAPIKey(shared.PermissionEditArtwork), HandleRefreshArtworkCache)
@@ -77,7 +76,6 @@ func RegisterAdmin(admin fiber.Router, cfg runtimecfg.RestConfig, hasTelegramBot
 
 	if hasTelegramBot {
 		bot := admin.Group("/bot")
-		bot.Get("/send_artwork_info", common.RequireAPIKey(shared.PermissionSendArtworkInfo), HandleSendArtworkInfoByTelegramBot)
 		bot.Post("/send_artwork_info", common.RequireAPIKey(shared.PermissionSendArtworkInfo), HandleSendArtworkInfoByTelegramBot)
 		bot.Post("/sendto", common.RequireAPIKey(shared.PermissionPostArtwork), HandleSendtoChatByTelegramBot)
 	}
