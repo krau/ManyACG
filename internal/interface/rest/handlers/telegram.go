@@ -2,11 +2,14 @@ package handlers
 
 import (
 	"context"
+	"errors"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/krau/ManyACG/internal/infra/kvstor"
 	"github.com/krau/ManyACG/internal/interface/rest/common"
 	"github.com/krau/ManyACG/internal/service"
 	"github.com/krau/ManyACG/internal/shared"
+	"github.com/krau/ManyACG/internal/shared/errs"
 )
 
 type RequestSendArtworkInfoByTelegramBot struct {
@@ -16,33 +19,103 @@ type RequestSendArtworkInfoByTelegramBot struct {
 }
 
 func HandleSendArtworkInfoByTelegramBot(ctx fiber.Ctx) error {
-	requestCtx := ctx.RequestCtx()
-	key := ctx.Get("X-API-KEY")
-	if key == "" {
-		return common.NewError(fiber.StatusUnauthorized, "api key is required")
-	}
-	serv := common.MustGetState[*service.Service](ctx, common.StateKeyService)
-	keyEnt, err := serv.GetApiKeyByKey(requestCtx, key)
-	if err != nil {
-		return common.NewError(fiber.StatusUnauthorized, "invalid api key")
-	}
-	if !keyEnt.HasPermission(shared.PermissionSendArtworkInfo) {
-		return common.NewError(fiber.StatusForbidden, "api key does not have permission")
-	}
-	if !keyEnt.CanUse() {
-		return common.NewError(fiber.StatusForbidden, "api key quota exceeded")
-	}
 	bot, ok := common.GetState[common.TelegramBot](ctx, common.StateKeyTelegramBot)
 	if !ok {
 		return common.NewError(fiber.StatusServiceUnavailable, "telegram bot is not enabled on this node")
 	}
+	serv := common.MustGetState[*service.Service](ctx, common.StateKeyService)
 	req := new(RequestSendArtworkInfoByTelegramBot)
 	if err := ctx.Bind().All(req); err != nil {
 		return err
 	}
-	serv.IncreaseApiKeyUsed(requestCtx, key)
+	sourceURL := serv.FindSourceURL(req.SourceURL)
+	if sourceURL == "" {
+		return common.NewError(fiber.StatusBadRequest, "no valid source url found")
+	}
+	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
+		return err
+	}
 	// current implement of SendArtworkInfo use a buffered channel, so it will return immediately and run in the background.
 	// thus we should use context.Background() here.
-	go bot.SendArtworkInfo(context.Background(), req.SourceURL, req.ChatID, req.AppendCaption)
+	go bot.SendArtworkInfo(context.Background(), sourceURL, req.ChatID, req.AppendCaption)
 	return ctx.JSON(common.NewSuccess("ok"))
+}
+
+type RequestSendtoChat struct {
+	SourceURL        string `json:"source_url"`
+	CacheID          string `json:"cache_id"`
+	ChatID           int64  `json:"chat_id" validate:"required" message:"chat_id is required"`
+	IncludePictures  []int  `json:"include_pictures"`
+	ExcludePictures  []int  `json:"exclude_pictures"`
+	SelectionExpr    string `json:"selection_expr"`
+	AutoExcludePromo bool   `json:"auto_exclude_promo"`
+}
+
+type ResponseSendtoChat struct {
+	SourceURL     string                       `json:"source_url"`
+	ChatID        int64                        `json:"chat_id"`
+	SelectedCount int                          `json:"selected_count"`
+	TotalCount    int                          `json:"total_count"`
+	Messages      []service.PublishedMediaMeta `json:"messages"`
+}
+
+func HandleSendtoChatByTelegramBot(ctx fiber.Ctx) error {
+	serv := common.MustGetState[*service.Service](ctx, common.StateKeyService)
+	store := common.MustGetState[kvstor.KVStore](ctx, common.StateKeyKVStore)
+	pub := serv.ChannelPublisher()
+	if pub == nil {
+		return common.NewError(fiber.StatusServiceUnavailable, "telegram bot is not enabled on this node")
+	}
+	req := new(RequestSendtoChat)
+	if err := ctx.Bind().JSON(req); err != nil {
+		return common.NewError(fiber.StatusBadRequest, "invalid JSON request body")
+	}
+	if req.ChatID == 0 {
+		return common.NewError(fiber.StatusBadRequest, "chat_id is required")
+	}
+	sourceURL, err := resolveSourceURL(ctx.RequestCtx(), serv, store, req.SourceURL, req.CacheID)
+	if err != nil {
+		return err
+	}
+	cached, err := serv.GetOrFetchCachedArtwork(ctx.Context(), sourceURL)
+	if err != nil {
+		return err
+	}
+	data := cached.Artwork.Data()
+	if data == nil {
+		return common.NewError(fiber.StatusInternalServerError, "cached artwork data is empty")
+	}
+	total := len(data.Pictures)
+	excluded, _, err := service.ResolvePictureSelection(data.Pictures, req.IncludePictures, req.ExcludePictures, req.SelectionExpr, req.AutoExcludePromo)
+	if err != nil {
+		if errors.Is(err, errs.ErrInvalidPictureSelection) {
+			return common.NewError(fiber.StatusBadRequest, err.Error())
+		}
+		return err
+	}
+	sendTarget := shared.ArtworkLike(cached)
+	selected := total
+	if len(excluded) > 0 && total > 0 {
+		filtered, err := service.FilterCachedArtworkPictures(data, excluded)
+		if err != nil {
+			return common.NewError(fiber.StatusBadRequest, err.Error())
+		}
+		sendTarget = filtered
+		selected = len(filtered.Pictures)
+	}
+	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
+		return err
+	}
+
+	metas, err := pub.SendToChat(ctx.Context(), req.ChatID, sendTarget)
+	if err != nil {
+		return err
+	}
+	return ctx.JSON(common.NewSuccess(&ResponseSendtoChat{
+		SourceURL:     cached.GetSourceURL(),
+		ChatID:        req.ChatID,
+		SelectedCount: selected,
+		TotalCount:    total,
+		Messages:      metas,
+	}))
 }

@@ -11,6 +11,7 @@ type Response[T any] struct {
 type Error struct {
 	Status  int    `json:"status"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -21,6 +22,7 @@ func (e *Error) Response() *Response[any] {
 	return &Response[any]{
 		Status:  e.Status,
 		Message: e.Message,
+		Data:    e.Data,
 	}
 }
 
@@ -28,6 +30,14 @@ func NewError(status int, message string) *Error {
 	return &Error{
 		Status:  status,
 		Message: message,
+	}
+}
+
+func NewErrorWithData(status int, message string, data any) *Error {
+	return &Error{
+		Status:  status,
+		Message: message,
+		Data:    data,
 	}
 }
 
