@@ -309,6 +309,8 @@ func (m *PublishJobManager) runJob(initial *PublishJob, sourceURL string, req Pu
 		}
 	} else {
 		job.Status = PublishJobStatusSucceeded
+		job.Stage = PublishStageCompleted
+		job.StageDetail = ""
 	}
 	cp := job
 	jobMu.Unlock()

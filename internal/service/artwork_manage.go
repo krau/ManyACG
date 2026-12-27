@@ -210,7 +210,18 @@ func (s *Service) RecaptionArtwork(ctx context.Context, id ouid.OUID) error {
 	if err != nil {
 		return err
 	}
-	return s.ChannelPublisher().RefreshCaption(ctx, aw)
+	if err := s.ChannelPublisher().RefreshCaption(ctx, aw); err != nil {
+		if errors.Is(err, errs.ErrChannelUnavailable) || errors.Is(err, errs.ErrArtworkNotInChannel) {
+			return err
+		}
+		return &PublishStageError{
+			Stage:   PublishStageTelegramRecaptioning,
+			Code:    "telegram_api_failed",
+			Message: SanitizeUpstreamError("recaption channel message failed", err),
+			Cause:   err,
+		}
+	}
+	return nil
 }
 
 // RefreshArtworkCache deletes CachedArtwork for the URL (refusing if currently posting)

@@ -693,6 +693,9 @@ func TestPublishJobManager_DeterministicDedupAndShutdown(t *testing.T) {
 	if finalJob.Status != service.PublishJobStatusSucceeded || finalJob.ArtworkID == "" || finalJob.Telegram == nil || !finalJob.Telegram.Posted {
 		t.Fatalf("unexpected final job: %+v", finalJob)
 	}
+	if finalJob.Stage != service.PublishStageCompleted || finalJob.StageDetail != "" {
+		t.Fatalf("expected completed stage with empty detail after success, got stage=%q detail=%q", finalJob.Stage, finalJob.StageDetail)
+	}
 
 	// Shutdown cancels new submissions cleanly.
 	mgr.Shutdown(2 * time.Second)

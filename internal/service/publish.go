@@ -33,6 +33,8 @@ const (
 	PublishStageTelegramPosting      PublishStage = "telegram_posting"
 	PublishStageCreating             PublishStage = "creating"
 	PublishStageTelegramRecaptioning PublishStage = "telegram_recaptioning"
+	PublishStageTelegramSending      PublishStage = "telegram_sending"
+	PublishStageCompleted            PublishStage = "completed"
 )
 
 type PublishedMediaType string
