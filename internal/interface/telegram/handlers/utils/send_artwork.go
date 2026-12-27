@@ -207,9 +207,22 @@ func SendArtworkInfo(ctx context.Context,
 	sourceUrl string,
 	chatID telego.ChatID,
 	opts SendArtworkInfoOptions) error {
+	_, err := SendArtworkInfoWithResult(ctx, store, bot, meta, serv, sourceUrl, chatID, opts)
+	return err
+}
+
+// SendArtworkInfoWithResult sends the artwork info preview message and returns the sent Telegram message.
+func SendArtworkInfoWithResult(ctx context.Context,
+	store kvstor.KVStore,
+	bot *telego.Bot,
+	meta *metautil.MetaData,
+	serv *service.Service,
+	sourceUrl string,
+	chatID telego.ChatID,
+	opts SendArtworkInfoOptions) (*telego.Message, error) {
 	sourceUrl = serv.FindSourceURL(sourceUrl)
 	if sourceUrl == "" {
-		return oops.New("no valid source url found")
+		return nil, oops.New("no valid source url found")
 	}
 	var waitMsg *telego.Message
 	var artwork shared.ArtworkLike
@@ -218,7 +231,7 @@ func SendArtworkInfo(ctx context.Context,
 		artwork = awent
 		created = true
 	} else if !errors.Is(err, errs.ErrRecordNotFound) {
-		return oops.Wrapf(err, "failed to get artwork by url: %s", sourceUrl)
+		return nil, oops.Wrapf(err, "failed to get artwork by url: %s", sourceUrl)
 	}
 	var deleted *entity.DeletedRecord
 	if !created {
@@ -229,14 +242,14 @@ func SendArtworkInfo(ctx context.Context,
 		if err == nil {
 			artwork = cached
 		} else if !errors.Is(err, errs.ErrRecordNotFound) {
-			return oops.Wrapf(err, "failed to get cached artwork by url: %s", sourceUrl)
+			return nil, oops.Wrapf(err, "failed to get cached artwork by url: %s", sourceUrl)
 		}
 		if artwork == nil {
 			// 既没有发布也没有缓存, 则尝试抓取
 			cbId := ouid.New().Hex()
 			err := store.Set(ctx, cbId, sourceUrl, time.Hour*24*7)
 			if err != nil {
-				return oops.Wrapf(err, "failed to create callback data")
+				return nil, oops.Wrapf(err, "failed to create callback data")
 			}
 			waitMsg, err = bot.SendMessage(ctx, telegoutil.
 				Message(chatID, sourceUrl+"\n正在获取作品信息...").
@@ -245,11 +258,11 @@ func SendArtworkInfo(ctx context.Context,
 					ArtworkPostKeyboard(meta, cbId)...,
 				)))
 			if err != nil {
-				return oops.Wrapf(err, "failed to send wait message")
+				return nil, oops.Wrapf(err, "failed to send wait message")
 			}
 			cached, err = serv.GetOrFetchCachedArtwork(ctx, sourceUrl)
 			if err != nil {
-				return oops.Wrapf(err, "failed to get or fetch cached artwork by url: %s", sourceUrl)
+				return nil, oops.Wrapf(err, "failed to get or fetch cached artwork by url: %s", sourceUrl)
 			}
 			artwork = cached
 		}
@@ -260,7 +273,7 @@ func SendArtworkInfo(ctx context.Context,
 		}
 	}
 	if artwork == nil {
-		return oops.New("no artwork found")
+		return nil, oops.New("no artwork found")
 	}
 	caption := ArtworkHTMLCaption(artwork)
 	caption += fmt.Sprintf("\n<i>该作品共有%d个媒体</i>", artwork.MediasCount())
@@ -275,11 +288,11 @@ func SendArtworkInfo(ctx context.Context,
 		HasPermission:  opts.HasPermission,
 	})
 	if err != nil {
-		return oops.Wrapf(err, "failed to create artwork info reply markup")
+		return nil, oops.Wrapf(err, "failed to create artwork info reply markup")
 	}
 	inputMedia, err := GetMediaInputMedia(ctx, serv, meta, artwork, artwork.FirstMedia())
 	if err != nil {
-		return oops.Wrapf(err, "failed to get picture preview input file")
+		return nil, oops.Wrapf(err, "failed to get picture preview input file")
 	}
 	defer func() {
 		err := inputMedia.Close()
@@ -308,7 +321,7 @@ func SendArtworkInfo(ctx context.Context,
 		media = m
 		mediaVideo = m
 	default:
-		return oops.New("unsupported media type")
+		return nil, oops.New("unsupported media type")
 	}
 
 	updateMediaFileID := func(msg *telego.Message) error {
@@ -433,9 +446,12 @@ func SendArtworkInfo(ctx context.Context,
 		editReq := telegoutil.EditMessageMedia(chatID, waitMsg.MessageID, media).WithReplyMarkup(replyMarkup)
 		msg, err := bot.EditMessageMedia(ctx, editReq)
 		if err != nil {
-			return oops.Wrapf(err, "failed to send artwork info media")
+			return nil, oops.Wrapf(err, "failed to send artwork info media")
 		}
-		return updateMediaFileID(msg)
+		if err := updateMediaFileID(msg); err != nil {
+			return msg, err
+		}
+		return msg, nil
 	}
 	if mediaPhoto != nil {
 		sendPhoto := telegoutil.Photo(chatID, mediaPhoto.Media).
@@ -448,9 +464,12 @@ func SendArtworkInfo(ctx context.Context,
 		}
 		msg, err := bot.SendPhoto(ctx, sendPhoto)
 		if err != nil {
-			return oops.Wrapf(err, "failed to send artwork info photo")
+			return nil, oops.Wrapf(err, "failed to send artwork info photo")
 		}
-		return updateMediaFileID(msg)
+		if err := updateMediaFileID(msg); err != nil {
+			return msg, err
+		}
+		return msg, nil
 	}
 	if mediaVideo != nil {
 		sendVideo := telegoutil.Video(chatID, mediaVideo.Media).
@@ -464,12 +483,15 @@ func SendArtworkInfo(ctx context.Context,
 		}
 		msg, err := bot.SendVideo(ctx, sendVideo)
 		if err != nil {
-			return oops.Wrapf(err, "failed to send artwork info video")
+			return nil, oops.Wrapf(err, "failed to send artwork info video")
 		}
-		return updateMediaFileID(msg)
+		if err := updateMediaFileID(msg); err != nil {
+			return msg, err
+		}
+		return msg, nil
 	}
 
-	return nil
+	return nil, nil
 }
 
 func GetPictureDocumentInputFile(ctx context.Context, serv *service.Service, meta *metautil.MetaData, artwork shared.ArtworkLike, picture shared.PictureLike) (*ioutil.Closer[telego.InputFile], error) {

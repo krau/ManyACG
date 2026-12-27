@@ -211,11 +211,19 @@ func HandleRecaptionArtwork(ctx fiber.Ctx) error {
 		case errors.Is(err, errs.ErrRecordNotFound):
 			return err
 		default:
+			if se, ok := errors.AsType[*service.PublishStageError](err); ok {
+				log.Warn("recaption channel message failed", "artwork_id", id.Hex(), "stage", se.Stage, "code", se.Code, "err", se.Cause)
+				return common.NewErrorWithData(
+					fiber.StatusBadGateway,
+					se.Message,
+					map[string]any{"code": se.Code, "stage": se.Stage},
+				)
+			}
 			log.Warn("recaption channel message failed", "artwork_id", id.Hex(), "err", err)
 			return common.NewErrorWithData(
 				fiber.StatusBadGateway,
 				service.SanitizeUpstreamError("recaption channel message failed", err),
-				map[string]any{"code": "telegram_api_failed"},
+				map[string]any{"code": "telegram_api_failed", "stage": service.PublishStageTelegramRecaptioning},
 			)
 		}
 	}

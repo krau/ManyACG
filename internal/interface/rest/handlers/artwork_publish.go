@@ -372,9 +372,9 @@ type RequestPublishArtwork struct {
 type ResponsePublishArtwork struct {
 	Artwork           *ResponseArtworkItem         `json:"artwork,omitempty"`
 	SourceURL         string                       `json:"source_url"`
-	PublishStatus     string                       `json:"publish_status,omitempty"`
-	WouldConflict     bool                         `json:"would_conflict,omitempty"`
-	ConflictCode      string                       `json:"conflict_code,omitempty"`
+	PublishStatus     string                         `json:"publish_status,omitempty"`
+	WouldConflict     *bool                          `json:"would_conflict,omitempty"`
+	ConflictCode      string                         `json:"conflict_code,omitempty"`
 	ExistingArtworkID string                       `json:"existing_artwork_id,omitempty"`
 	DeletedAt         string                       `json:"deleted_at,omitempty"`
 	SelectedCount     int                          `json:"selected_count"`
@@ -491,7 +491,6 @@ func HandlePublishArtwork(ctx fiber.Ctx) error {
 	resp := &ResponsePublishArtwork{
 		SourceURL:         res.SourceURL,
 		PublishStatus:     res.PublishStatus,
-		WouldConflict:     res.WouldConflict,
 		ConflictCode:      res.ConflictCode,
 		ExistingArtworkID: res.ExistingArtworkID,
 		SelectedCount:     res.SelectedCount,
@@ -503,6 +502,10 @@ func HandlePublishArtwork(ctx fiber.Ctx) error {
 		SimilarPictures:   res.SimilarPictures,
 		Warnings:          res.Warnings,
 		DryRun:            res.DryRun,
+	}
+	if res.DryRun {
+		wc := res.WouldConflict
+		resp.WouldConflict = &wc
 	}
 	if res.DeletedAt != nil {
 		resp.DeletedAt = res.DeletedAt.UTC().Format(time.RFC3339)

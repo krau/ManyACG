@@ -39,6 +39,76 @@ func HandleSendArtworkInfoByTelegramBot(ctx fiber.Ctx) error {
 	return ctx.JSON(common.NewSuccess("ok"))
 }
 
+type RequestAdminSendArtworkInfoByTelegramBot struct {
+	SourceURL     string `json:"source_url" query:"source_url" form:"source_url"`
+	CacheID       string `json:"cache_id" query:"cache_id" form:"cache_id"`
+	ChatID        int64  `json:"chat_id" query:"chat_id" form:"chat_id"`
+	AppendCaption string `json:"append_caption" query:"append_caption" form:"append_caption"`
+	Async         bool   `json:"async" query:"async" form:"async"`
+}
+
+type ResponseAdminSendArtworkInfo struct {
+	SourceURL string `json:"source_url"`
+	ChatID    int64  `json:"chat_id"`
+	MessageID int    `json:"message_id,omitempty"`
+	Queued    bool   `json:"queued,omitempty"`
+}
+
+func HandleAdminSendArtworkInfoByTelegramBot(ctx fiber.Ctx) error {
+	bot, ok := common.GetState[common.TelegramBot](ctx, common.StateKeyTelegramBot)
+	if !ok {
+		return common.NewError(fiber.StatusServiceUnavailable, "telegram bot is not enabled on this node")
+	}
+	serv := common.MustGetState[*service.Service](ctx, common.StateKeyService)
+	store := common.MustGetState[kvstor.KVStore](ctx, common.StateKeyKVStore)
+
+	req := new(RequestAdminSendArtworkInfoByTelegramBot)
+	if len(ctx.Body()) > 0 {
+		if err := ctx.Bind().JSON(req); err != nil {
+			return common.NewError(fiber.StatusBadRequest, "invalid JSON request body")
+		}
+	} else {
+		if err := ctx.Bind().All(req); err != nil {
+			return err
+		}
+	}
+	if req.ChatID == 0 {
+		return common.NewError(fiber.StatusBadRequest, "chat_id is required")
+	}
+	sourceURL, err := resolveSourceURL(ctx.RequestCtx(), serv, store, req.SourceURL, req.CacheID)
+	if err != nil {
+		return err
+	}
+
+	if req.Async {
+		go bot.SendArtworkInfo(context.Background(), sourceURL, req.ChatID, req.AppendCaption)
+		return ctx.Status(fiber.StatusAccepted).JSON(&common.Response[*ResponseAdminSendArtworkInfo]{
+			Status:  fiber.StatusAccepted,
+			Message: "accepted",
+			Data: &ResponseAdminSendArtworkInfo{
+				SourceURL: sourceURL,
+				ChatID:    req.ChatID,
+				Queued:    true,
+			},
+		})
+	}
+
+	msgID, err := bot.SendArtworkInfoSync(ctx.Context(), sourceURL, req.ChatID, req.AppendCaption)
+	if err != nil {
+		log.Warn("telegram send_artwork_info failed", "chat_id", req.ChatID, "url", sourceURL, "err", err)
+		return common.NewErrorWithData(
+			fiber.StatusBadGateway,
+			service.SanitizeUpstreamError("telegram send artwork info failed", err),
+			map[string]any{"code": "telegram_api_failed", "stage": service.PublishStageTelegramSending},
+		)
+	}
+	return ctx.JSON(common.NewSuccess(&ResponseAdminSendArtworkInfo{
+		SourceURL: sourceURL,
+		ChatID:    req.ChatID,
+		MessageID: msgID,
+	}))
+}
+
 type RequestSendtoChat struct {
 	SourceURL        string `json:"source_url"`
 	CacheID          string `json:"cache_id"`
@@ -120,7 +190,7 @@ func HandleSendtoChatByTelegramBot(ctx fiber.Ctx) error {
 		return common.NewErrorWithData(
 			fiber.StatusBadGateway,
 			service.SanitizeUpstreamError("telegram send failed", err),
-			map[string]any{"code": "telegram_api_failed"},
+			map[string]any{"code": "telegram_api_failed", "stage": service.PublishStageTelegramSending},
 		)
 	}
 	if !partial {

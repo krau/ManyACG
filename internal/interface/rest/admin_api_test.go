@@ -117,6 +117,8 @@ func (s *testStorage) Delete(_ context.Context, detail shared.StorageDetail) err
 type testChannelPub struct {
 	nextID     int
 	publishErr error
+	refreshErr error
+	sendErr    error
 }
 
 func (p *testChannelPub) Available() bool  { return true }
@@ -143,10 +145,31 @@ func (p *testChannelPub) PublishArtwork(_ context.Context, aw *entity.CachedArtw
 	}
 	return out, nil
 }
-func (p *testChannelPub) RefreshCaption(context.Context, *entity.Artwork) error { return nil }
+func (p *testChannelPub) RefreshCaption(context.Context, *entity.Artwork) error { return p.refreshErr }
 func (p *testChannelPub) SendToChat(_ context.Context, chatID int64, _ shared.ArtworkLike) ([]service.TelegramPublishedMedia, error) {
+	if p.sendErr != nil {
+		return nil, p.sendErr
+	}
 	p.nextID++
 	return []service.TelegramPublishedMedia{{MediaType: service.PublishedMediaTypePhoto, Index: 0, ChatID: chatID, MessageID: p.nextID}}, nil
+}
+
+type testTelegramBot struct {
+	nextMsgID  int
+	syncErr    error
+	asyncCalls int
+}
+
+func (b *testTelegramBot) SendArtworkInfo(_ context.Context, _ string, _ int64, _ string) {
+	b.asyncCalls++
+}
+
+func (b *testTelegramBot) SendArtworkInfoSync(_ context.Context, _ string, _ int64, _ string) (int, error) {
+	if b.syncErr != nil {
+		return 0, b.syncErr
+	}
+	b.nextMsgID++
+	return b.nextMsgID, nil
 }
 
 func makePNGBytes(t *testing.T, w, h int, seed byte) []byte {
@@ -168,6 +191,7 @@ type restTestSuite struct {
 	restApp *rest.RestApp
 	serv    *service.Service
 	jobMgr  *service.PublishJobManager
+	tgBot   *testTelegramBot
 	fetcher *testFetcher
 	imgSrv  *httptest.Server
 	pngA    []byte
@@ -241,7 +265,14 @@ func newRestTestSuite(t *testing.T, restCfg runtimecfg.RestConfig, withChannel b
 		Role:         runtimecfg.RoleMain,
 		Capabilities: runtimecfg.Capabilities{runtimecfg.CapabilityRead},
 	}
-	restApp, err := rest.New(restCfg, appCfg, serv, kv, rest.WithPublishJobManager(jobMgr))
+	var restOpts []rest.RestAppOption
+	restOpts = append(restOpts, rest.WithPublishJobManager(jobMgr))
+	var tgBot *testTelegramBot
+	if withChannel {
+		tgBot = &testTelegramBot{}
+		restOpts = append(restOpts, rest.WithTelegramBot(tgBot))
+	}
+	restApp, err := rest.New(restCfg, appCfg, serv, kv, restOpts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,6 +280,7 @@ func newRestTestSuite(t *testing.T, restCfg runtimecfg.RestConfig, withChannel b
 		restApp: restApp,
 		serv:    serv,
 		jobMgr:  jobMgr,
+		tgBot:   tgBot,
 		fetcher: fetcher,
 		imgSrv:  imgSrv,
 		pngA:    pngA,
@@ -491,6 +523,20 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 		t.Fatalf("expected 400 on invalid clear_telegram_file_ids query param, got %d", badQueryResp.StatusCode)
 	}
 
+	// 5c. Dry-run on unpublished artwork always emits explicit would_conflict=false (never omitted).
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
+		"cache_id":           cacheID,
+		"auto_exclude_promo": true,
+		"dry_run":            true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on dry_run of new artwork, got %d: %v", resp.StatusCode, body)
+	}
+	dryNewData := body["data"].(map[string]any)
+	if wc, exists := dryNewData["would_conflict"]; !exists || wc != false {
+		t.Fatalf("expected explicit would_conflict=false in dry_run response, got exists=%v val=%v (%v)", exists, wc, dryNewData)
+	}
+
 	// 6. Sync publish (auto_exclude_promo) -> 409 already exists -> Patch -> Reindex 503 -> Delete -> 409 deleted -> force_undelete succeeds.
 	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_sudo", false, map[string]any{
 		"cache_id":           cacheID,
@@ -500,6 +546,9 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 		t.Fatalf("expected 200 on publish, got %d: %v", resp.StatusCode, body)
 	}
 	pubData := body["data"].(map[string]any)
+	if _, exists := pubData["would_conflict"]; exists {
+		t.Fatalf("expected would_conflict to be omitted on non-dry-run publish, got %v", pubData)
+	}
 	if int(pubData["selected_count"].(float64)) != 1 || int(pubData["total_count"].(float64)) != 2 {
 		t.Fatalf("expected auto_exclude_promo to select 1/2, got %v/%v", pubData["selected_count"], pubData["total_count"])
 	}
@@ -561,7 +610,64 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 	if errData, ok := body["data"].(map[string]any); !ok || errData["code"] != "telegram_publish_failed" || errData["stage"] != "telegram_posting" {
 		t.Fatalf("unexpected error data: %v", body)
 	}
+	suite.serv.SetChannelPublisher(&testChannelPub{
+		refreshErr: errors.New(`telego: editMessageCaption: api: 400 "Bad Request: message to edit not found"`),
+		sendErr:    errors.New(`telego: sendPhoto: api: 400 "Bad Request: chat not found"`),
+	})
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/telegram/artworks/"+artworkID+"/recaption", "key_sudo", false, nil)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on recaption failure, got %d: %v", resp.StatusCode, body)
+	}
+	if errData, ok := body["data"].(map[string]any); !ok || errData["code"] != "telegram_api_failed" || errData["stage"] != "telegram_recaptioning" {
+		t.Fatalf("expected code=telegram_api_failed & stage=telegram_recaptioning on recaption 502, got %v", body)
+	}
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/telegram/sendto", "key_sudo", false, map[string]any{
+		"source_url": url1,
+		"chat_id":    12345,
+	})
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on sendto failure, got %d: %v", resp.StatusCode, body)
+	}
+	if errData, ok := body["data"].(map[string]any); !ok || errData["code"] != "telegram_api_failed" || errData["stage"] != "telegram_sending" {
+		t.Fatalf("expected code=telegram_api_failed & stage=telegram_sending on sendto 502, got %v", body)
+	}
 	suite.serv.SetChannelPublisher(&testChannelPub{})
+
+	// 6d. Admin telegram/send_artwork_info runs synchronously by default (returning message_id and 502 errors) and supports async=true.
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/telegram/send_artwork_info", "key_sudo", false, map[string]any{
+		"source_url": url1,
+		"chat_id":    12345,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on sync send_artwork_info, got %d: %v", resp.StatusCode, body)
+	}
+	sendInfoData := body["data"].(map[string]any)
+	if int(sendInfoData["message_id"].(float64)) != 1 || int64(sendInfoData["chat_id"].(float64)) != 12345 {
+		t.Fatalf("unexpected sync send_artwork_info response: %v", sendInfoData)
+	}
+	suite.tgBot.syncErr = errors.New(`telego: sendPhoto: api: 400 "Bad Request: chat not found"`)
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/telegram/send_artwork_info", "key_sudo", false, map[string]any{
+		"source_url": url1,
+		"chat_id":    12345,
+	})
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on sync send_artwork_info failure, got %d: %v", resp.StatusCode, body)
+	}
+	if errData, ok := body["data"].(map[string]any); !ok || errData["code"] != "telegram_api_failed" || errData["stage"] != "telegram_sending" {
+		t.Fatalf("expected code=telegram_api_failed & stage=telegram_sending on send_artwork_info 502, got %v", body)
+	}
+	suite.tgBot.syncErr = nil
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/telegram/send_artwork_info", "key_sudo", false, map[string]any{
+		"source_url": url1,
+		"chat_id":    12345,
+		"async":      true,
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 on async send_artwork_info, got %d: %v", resp.StatusCode, body)
+	}
+	if body["data"].(map[string]any)["queued"] != true {
+		t.Fatalf("expected queued=true on async send_artwork_info, got %v", body)
+	}
 
 	resp, _ = doJSON(adminApp, http.MethodPatch, "/api/v1/admin/artworks/"+artworkID, "key_sudo", false, map[string]any{"title": "Updated"})
 	if resp.StatusCode != http.StatusOK {
@@ -604,8 +710,12 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 polling job, got %d: %v", resp.StatusCode, body)
 	}
-	if body["data"].(map[string]any)["status"] != string(service.PublishJobStatusSucceeded) {
-		t.Fatalf("expected job succeeded, got %v", body)
+	jobData := body["data"].(map[string]any)
+	if jobData["status"] != string(service.PublishJobStatusSucceeded) || jobData["stage"] != string(service.PublishStageCompleted) {
+		t.Fatalf("expected job succeeded at completed stage, got %v", body)
+	}
+	if _, hasDetail := jobData["stage_detail"]; hasDetail {
+		t.Fatalf("expected empty stage_detail on completed job, got %v", jobData)
 	}
 
 	// 8. Public read route AND legacy API-key route are NOT rate-limit-bypassed by arbitrary X-API-KEY headers.

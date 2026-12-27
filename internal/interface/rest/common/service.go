@@ -17,6 +17,7 @@ const (
 
 type TelegramBot interface {
 	SendArtworkInfo(ctx context.Context, sourceUrl string, chatID int64, appendCaption string)
+	SendArtworkInfoSync(ctx context.Context, sourceUrl string, chatID int64, appendCaption string) (int, error)
 }
 
 func GetState[T any](ctx fiber.Ctx, key string) (T, bool) {

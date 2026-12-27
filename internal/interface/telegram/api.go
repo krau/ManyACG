@@ -42,3 +42,30 @@ func (b *BotApp) SendArtworkInfo(ctx context.Context, sourceUrl string, chatID i
 		appendCaption: appendCaption,
 	}
 }
+
+// SendArtworkInfoSync sends the artwork info card synchronously and returns the sent Telegram message ID.
+func (b *BotApp) SendArtworkInfoSync(ctx context.Context, sourceUrl string, chatID int64, appendCaption string) (int, error) {
+	msg, err := utils.SendArtworkInfoWithResult(
+		ctx,
+		b.store,
+		b.bot,
+		b.meta,
+		b.serv,
+		sourceUrl,
+		telegoutil.ID(chatID),
+		utils.SendArtworkInfoOptions{
+			AppendCaption: appendCaption,
+			HasPermission: true,
+		},
+	)
+	if err != nil {
+		if msg != nil {
+			return msg.MessageID, err
+		}
+		return 0, err
+	}
+	if msg == nil {
+		return 0, nil
+	}
+	return msg.MessageID, nil
+}
