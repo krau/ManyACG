@@ -199,6 +199,11 @@ func (p *stubChannelPublisher) RefreshCaption(context.Context, *entity.Artwork) 
 	return nil
 }
 
+func (p *stubChannelPublisher) RefreshCaptionInChat(context.Context, int64, *entity.Artwork) error {
+	p.recaptionCalls.Add(1)
+	return nil
+}
+
 func (p *stubChannelPublisher) SendToChat(_ context.Context, chatID int64, artwork shared.ArtworkLike) ([]service.TelegramPublishedMedia, error) {
 	msgID := int(p.nextMsgID.Add(1))
 	return []service.TelegramPublishedMedia{{
@@ -208,6 +213,10 @@ func (p *stubChannelPublisher) SendToChat(_ context.Context, chatID int64, artwo
 		MessageID: msgID,
 		FileID:    fmt.Sprintf("file_%d", msgID),
 	}}, nil
+}
+
+func (p *stubChannelPublisher) DeleteMessages(context.Context, int64, []int) error {
+	return nil
 }
 
 func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {

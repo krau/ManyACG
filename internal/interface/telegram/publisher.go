@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/krau/ManyACG/internal/interface/telegram/handlers/utils"
@@ -54,20 +55,52 @@ func (b *BotApp) PublishArtwork(ctx context.Context, artwork *entity.CachedArtwo
 }
 
 func (b *BotApp) RefreshCaption(ctx context.Context, artwork *entity.Artwork) error {
-	if !b.Available() || artwork == nil {
+	if b == nil || b.bot == nil || b.meta == nil {
 		return errs.ErrChannelUnavailable
+	}
+	if artwork == nil {
+		return errs.ErrArtworkNotInChannel
 	}
 	first := artwork.FirstMedia()
 	if first == nil {
 		return errs.ErrArtworkNotInChannel
 	}
-	msgID := first.GetTelegramInfo().MessageID(b.meta.ChannelChatID().ID)
+	var chatIDs []int64
+	for chatID, msg := range first.GetTelegramInfo().Messages {
+		if chatID != 0 && msg.MessageID > 0 {
+			chatIDs = append(chatIDs, chatID)
+		}
+	}
+	if len(chatIDs) == 0 {
+		return errs.ErrArtworkNotInChannel
+	}
+	slices.Sort(chatIDs)
+	for _, chatID := range chatIDs {
+		if err := b.RefreshCaptionInChat(ctx, chatID, artwork); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *BotApp) RefreshCaptionInChat(ctx context.Context, chatID int64, artwork *entity.Artwork) error {
+	if b == nil || b.bot == nil || b.meta == nil {
+		return errs.ErrChannelUnavailable
+	}
+	if chatID == 0 || artwork == nil {
+		return errs.ErrArtworkNotInChannel
+	}
+	first := artwork.FirstMedia()
+	if first == nil {
+		return errs.ErrArtworkNotInChannel
+	}
+	msgID := first.GetTelegramInfo().MessageID(chatID)
 	if msgID == 0 {
 		return errs.ErrArtworkNotInChannel
 	}
 	caption := utils.ChannelArtworkCaption(ctx, b.store, artwork)
 	_, err := b.bot.EditMessageCaption(ctx, telegoutil.
-		EditMessageCaption(b.meta.ChannelChatID(), msgID, caption).
+		EditMessageCaption(telegoutil.ID(chatID), msgID, caption).
 		WithParseMode(telego.ModeHTML))
 	if err != nil && strings.Contains(strings.ToLower(err.Error()), "message is not modified") {
 		return nil
@@ -85,6 +118,42 @@ func (b *BotApp) SendToChat(ctx context.Context, chatID int64, artwork shared.Ar
 		return nil, err
 	}
 	return b.convertMediaGroupResults(chatID, results), nil
+}
+
+func (b *BotApp) DeleteMessages(ctx context.Context, chatID int64, messageIDs []int) error {
+	if b == nil || b.bot == nil {
+		return errs.ErrChannelUnavailable
+	}
+	if chatID == 0 {
+		return oops.New("chat_id is required")
+	}
+	cleaned := make([]int, 0, len(messageIDs))
+	for _, id := range messageIDs {
+		if id > 0 {
+			cleaned = append(cleaned, id)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	slices.Sort(cleaned)
+	cleaned = slices.Compact(cleaned)
+
+	target := telegoutil.ID(chatID)
+	const maxBatch = 100
+	for start := 0; start < len(cleaned); start += maxBatch {
+		end := min(start+maxBatch, len(cleaned))
+		if err := b.bot.DeleteMessages(ctx, &telego.DeleteMessagesParams{
+			ChatID:     target,
+			MessageIDs: cleaned[start:end],
+		}); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "message to delete not found") {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *BotApp) convertMediaGroupResults(chatID int64, results []utils.MediaGroupResultMessage) []service.TelegramPublishedMedia {

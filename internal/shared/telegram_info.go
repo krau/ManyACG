@@ -86,6 +86,13 @@ func (t *TelegramInfo) ClearFileIDs() {
 	t.FileIDs = make(map[int64]map[TelegramMediaType]string)
 }
 
+func (t *TelegramInfo) ClearMessage(chatID int64) {
+	if t.Messages == nil {
+		return
+	}
+	delete(t.Messages, chatID)
+}
+
 func (t *TelegramInfo) MergeFrom(other *TelegramInfo) {
 	if other == nil {
 		return

@@ -34,6 +34,7 @@ const (
 	PublishStageCreating             PublishStage = "creating"
 	PublishStageTelegramRecaptioning PublishStage = "telegram_recaptioning"
 	PublishStageTelegramSending      PublishStage = "telegram_sending"
+	PublishStageTelegramDeleting     PublishStage = "telegram_deleting"
 	PublishStageCompleted            PublishStage = "completed"
 )
 
@@ -60,6 +61,27 @@ type TelegramPublishResult struct {
 	Messages []TelegramPublishedMedia `json:"messages,omitempty" msgpack:"messages,omitempty"`
 }
 
+type TelegramChatDeleteResult struct {
+	ChatID            int64 `json:"chat_id"`
+	DeletedMessageIDs []int `json:"deleted_message_ids"`
+}
+
+type TelegramDeleteResult struct {
+	Deleted bool                       `json:"deleted"`
+	Chats   []TelegramChatDeleteResult `json:"chats,omitempty"`
+}
+
+type TelegramChatError struct {
+	ChatID int64  `json:"chat_id"`
+	Error  string `json:"error"`
+}
+
+type TelegramRecaptionResult struct {
+	Recaptioned bool                `json:"recaptioned"`
+	ChatIDs     []int64             `json:"chat_ids,omitempty"`
+	FailedChats []TelegramChatError `json:"failed_chats,omitempty"`
+}
+
 type TelegramSimilarPictureRef struct {
 	MessageID  int    `json:"message_id,omitempty" msgpack:"message_id,omitempty"`
 	MessageURL string `json:"message_url,omitempty" msgpack:"message_url,omitempty"`
@@ -74,7 +96,9 @@ type ChannelPublisher interface {
 	ChannelMessageURL(messageID int) string
 	PublishArtwork(ctx context.Context, artwork *entity.CachedArtworkData) ([]TelegramPublishedMedia, error)
 	RefreshCaption(ctx context.Context, artwork *entity.Artwork) error
+	RefreshCaptionInChat(ctx context.Context, chatID int64, artwork *entity.Artwork) error
 	SendToChat(ctx context.Context, chatID int64, artwork shared.ArtworkLike) ([]TelegramPublishedMedia, error)
+	DeleteMessages(ctx context.Context, chatID int64, messageIDs []int) error
 }
 
 type DedupPolicy string
@@ -179,6 +203,7 @@ type PublishStageError struct {
 	Code    string
 	Message string
 	Cause   error
+	Details map[string]any
 }
 
 func (e *PublishStageError) Error() string {
@@ -790,7 +815,7 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 	// Stage: Recaption Telegram channel message with canonical artwork ID and resolved tags.
 	if result.Telegram != nil && result.Telegram.Posted && pub != nil && pub.Available() {
 		req.Hooks.stage(PublishStageTelegramRecaptioning, "正在更新频道消息描述...")
-		if err := pub.RefreshCaption(ctx, createdEnt); err != nil && !errors.Is(err, errs.ErrArtworkNotInChannel) {
+		if err := pub.RefreshCaptionInChat(ctx, pub.ChannelID(), createdEnt); err != nil && !errors.Is(err, errs.ErrArtworkNotInChannel) {
 			warn := fmt.Sprintf("recaption telegram channel message failed: %v", err)
 			log.Warn("failed to recaption posted artwork message", "url", sourceURL, "err", err)
 			result.Warnings = append(result.Warnings, warn)
