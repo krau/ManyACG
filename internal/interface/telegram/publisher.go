@@ -41,7 +41,7 @@ func (b *BotApp) ChannelMessageURL(messageID int) string {
 	return b.meta.ChannelMessageURL(messageID)
 }
 
-func (b *BotApp) PublishArtwork(ctx context.Context, artwork *entity.CachedArtworkData) ([]service.PublishedMediaMeta, error) {
+func (b *BotApp) PublishArtwork(ctx context.Context, artwork *entity.CachedArtworkData) ([]service.TelegramPublishedMedia, error) {
 	if !b.Available() {
 		return nil, oops.New("telegram channel publisher is not available")
 	}
@@ -75,7 +75,7 @@ func (b *BotApp) RefreshCaption(ctx context.Context, artwork *entity.Artwork) er
 	return err
 }
 
-func (b *BotApp) SendToChat(ctx context.Context, chatID int64, artwork shared.ArtworkLike) ([]service.PublishedMediaMeta, error) {
+func (b *BotApp) SendToChat(ctx context.Context, chatID int64, artwork shared.ArtworkLike) ([]service.TelegramPublishedMedia, error) {
 	if b == nil || b.bot == nil || b.meta == nil {
 		return nil, oops.New("telegram bot is not available")
 	}
@@ -87,8 +87,8 @@ func (b *BotApp) SendToChat(ctx context.Context, chatID int64, artwork shared.Ar
 	return b.convertMediaGroupResults(chatID, results), nil
 }
 
-func (b *BotApp) convertMediaGroupResults(chatID int64, results []utils.MediaGroupResultMessage) []service.PublishedMediaMeta {
-	out := make([]service.PublishedMediaMeta, 0, len(results))
+func (b *BotApp) convertMediaGroupResults(chatID int64, results []utils.MediaGroupResultMessage) []service.TelegramPublishedMedia {
+	out := make([]service.TelegramPublishedMedia, 0, len(results))
 	isMainChannel := b.meta != nil && chatID == b.meta.ChannelChatID().ID
 	for _, r := range results {
 		var mt service.PublishedMediaType
@@ -102,10 +102,10 @@ func (b *BotApp) convertMediaGroupResults(chatID int64, results []utils.MediaGro
 		default:
 			continue
 		}
-		meta := service.PublishedMediaMeta{
+		meta := service.TelegramPublishedMedia{
 			MediaType:    mt,
 			Index:        r.Index,
-			ChannelID:    chatID,
+			ChatID:       chatID,
 			MessageID:    r.Message.MessageID,
 			MediaGroupID: r.Message.MediaGroupID,
 			FileID:       r.FileID,

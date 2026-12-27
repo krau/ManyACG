@@ -294,8 +294,10 @@ func HandleDedupArtwork(ctx fiber.Ctx) error {
 			}
 			if pub != nil && pub.Available() {
 				if msgID := h.Picture.TelegramInfo.Data().MessageID(pub.ChannelID()); msgID != 0 {
-					item.ChannelMessageID = msgID
-					item.ChannelMessageURL = pub.ChannelMessageURL(msgID)
+					item.Telegram = &service.TelegramSimilarPictureRef{
+						MessageID:  msgID,
+						MessageURL: pub.ChannelMessageURL(msgID),
+					}
 				}
 			}
 			hits = append(hits, item)
@@ -370,7 +372,7 @@ type RequestPublishArtwork struct {
 	RemoveTags       []string  `json:"remove_tags"`
 	ForceUndelete    bool      `json:"force_undelete"`
 	SkipTagging      bool      `json:"skip_tagging"`
-	SkipChannel      bool      `json:"skip_channel"`
+	SkipTelegram     bool      `json:"skip_telegram"`
 	SkipDedup        bool      `json:"skip_dedup"`
 	DedupPolicy      string    `json:"dedup_policy"`
 	DedupMinScore    float32   `json:"dedup_min_score"`
@@ -390,10 +392,9 @@ type ResponsePublishArtwork struct {
 	TotalCount        int                          `json:"total_count"`
 	SelectedIndexes   []int                        `json:"selected_indexes,omitempty"`
 	ExcludedIndexes   []int                        `json:"excluded_indexes,omitempty"`
-	PredictedTags     []string                     `json:"predicted_tags,omitempty"`
-	ChannelPosted     bool                         `json:"channel_posted"`
-	ChannelMessages   []service.PublishedMediaMeta `json:"channel_messages,omitempty"`
-	SimilarPictures   []service.SimilarPictureHit  `json:"similar_pictures,omitempty"`
+	PredictedTags     []string                       `json:"predicted_tags,omitempty"`
+	Telegram          *service.TelegramPublishResult `json:"telegram,omitempty"`
+	SimilarPictures   []service.SimilarPictureHit    `json:"similar_pictures,omitempty"`
 	Warnings          []string                     `json:"warnings,omitempty"`
 	DryRun            bool                         `json:"dry_run,omitempty"`
 }
@@ -455,16 +456,20 @@ func HandlePublishArtwork(ctx fiber.Ctx) error {
 		RemoveTags:            req.RemoveTags,
 		ForceUndelete:         req.ForceUndelete,
 		SkipTagging:           req.SkipTagging,
-		SkipChannel:           req.SkipChannel,
+		SkipTelegram:          req.SkipTelegram,
 		SkipDedup:             req.SkipDedup,
 		DedupPolicy:           policy,
 		DedupMinScore:         req.DedupMinScore,
 		DryRun:                req.DryRun,
 	}
 
-	// Validate channel availability upfront before consuming quota or queuing real publish jobs.
-	if !publishReq.DryRun && !publishReq.SkipChannel && !serv.ChannelPublisherAvailable() {
-		return common.NewError(fiber.StatusServiceUnavailable, "telegram channel publisher is not available; enable telegram bot or set skip_channel=true")
+	// Validate Telegram publisher availability upfront before consuming quota or queuing real publish jobs.
+	if !publishReq.DryRun && !publishReq.SkipTelegram && !serv.ChannelPublisherAvailable() {
+		return common.NewErrorWithData(
+			fiber.StatusServiceUnavailable,
+			"telegram channel publisher is not available; enable telegram bot or set skip_telegram=true",
+			map[string]any{"code": "telegram_unavailable"},
+		)
 	}
 
 	if req.Async && !req.DryRun {
@@ -525,8 +530,7 @@ func HandlePublishArtwork(ctx fiber.Ctx) error {
 		SelectedIndexes:   res.SelectedIndexes,
 		ExcludedIndexes:   res.ExcludedIndexes,
 		PredictedTags:     res.PredictedTags,
-		ChannelPosted:     res.ChannelPosted,
-		ChannelMessages:   res.ChannelMessages,
+		Telegram:          res.Telegram,
 		SimilarPictures:   res.SimilarPictures,
 		Warnings:          res.Warnings,
 		DryRun:            res.DryRun,
@@ -600,7 +604,11 @@ func mapPublishError(err error) error {
 	case errors.Is(err, errs.ErrArtworkDeleted):
 		return common.NewErrorWithData(fiber.StatusConflict, "artwork has been deleted", map[string]any{"code": "deleted"})
 	case errors.Is(err, errs.ErrChannelUnavailable):
-		return common.NewError(fiber.StatusServiceUnavailable, "telegram channel publisher is not available; enable telegram bot or set skip_channel=true")
+		return common.NewErrorWithData(
+			fiber.StatusServiceUnavailable,
+			"telegram channel publisher is not available; enable telegram bot or set skip_telegram=true",
+			map[string]any{"code": "telegram_unavailable"},
+		)
 	case errors.Is(err, errs.ErrInvalidPictureSelection), errors.Is(err, errs.ErrUnsupportedSource):
 		return common.NewError(fiber.StatusBadRequest, err.Error())
 	default:

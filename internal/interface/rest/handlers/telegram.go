@@ -53,11 +53,11 @@ type RequestSendtoChat struct {
 }
 
 type ResponseSendtoChat struct {
-	SourceURL     string                       `json:"source_url"`
-	ChatID        int64                        `json:"chat_id"`
-	SelectedCount int                          `json:"selected_count"`
-	TotalCount    int                          `json:"total_count"`
-	Messages      []service.PublishedMediaMeta `json:"messages"`
+	SourceURL     string                           `json:"source_url"`
+	ChatID        int64                            `json:"chat_id"`
+	SelectedCount int                              `json:"selected_count"`
+	TotalCount    int                              `json:"total_count"`
+	Messages      []service.TelegramPublishedMedia `json:"messages"`
 }
 
 func HandleSendtoChatByTelegramBot(ctx fiber.Ctx) error {

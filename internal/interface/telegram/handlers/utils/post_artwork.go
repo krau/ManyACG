@@ -145,8 +145,8 @@ func NotifySimilarPicturesToChat(
 		text.WriteString(fmt.Sprintf("检测到 %d 张与作品 <a href='%s'>%s 第 %d 张图片</a>相似的图片", len(sims), picURL, EscapeHTML(ent.Title), idx))
 		for j, sim := range sims {
 			simURL := sim.MatchedSourceURL
-			if sim.ChannelMessageURL != "" {
-				simURL = sim.ChannelMessageURL
+			if sim.Telegram != nil && sim.Telegram.MessageURL != "" {
+				simURL = sim.Telegram.MessageURL
 			}
 			text.WriteString(fmt.Sprintf("\n\n%d - <a href='%s'>%s_%d</a>", j+1, simURL, EscapeHTML(sim.MatchedTitle), sim.MatchedOrderIndex))
 		}

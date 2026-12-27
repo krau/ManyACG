@@ -244,9 +244,9 @@ func HandleRecaptionArtwork(ctx fiber.Ctx) error {
 }
 
 type RequestRefreshArtworkCache struct {
-	SourceURL    string `json:"source_url" query:"source_url"`
-	CacheID      string `json:"cache_id" query:"cache_id"`
-	ClearFileIDs bool   `json:"clear_file_ids" query:"clear_file_ids"`
+	SourceURL            string `json:"source_url" query:"source_url"`
+	CacheID              string `json:"cache_id" query:"cache_id"`
+	ClearTelegramFileIDs bool   `json:"clear_telegram_file_ids" query:"clear_telegram_file_ids"`
 }
 
 func HandleRefreshArtworkCache(ctx fiber.Ctx) error {
@@ -271,7 +271,7 @@ func HandleRefreshArtworkCache(ctx fiber.Ctx) error {
 		return err
 	}
 
-	if err := serv.RefreshArtworkCache(ctx.Context(), sourceURL, req.ClearFileIDs); err != nil {
+	if err := serv.RefreshArtworkCache(ctx.Context(), sourceURL, req.ClearTelegramFileIDs); err != nil {
 		if errors.Is(err, errs.ErrArtworkPosting) {
 			return common.NewErrorWithData(fiber.StatusConflict, "artwork is currently being published", map[string]any{"code": "already_posting"})
 		}

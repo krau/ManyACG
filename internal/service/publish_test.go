@@ -157,7 +157,7 @@ func (p *stubChannelPublisher) ChannelMessageURL(messageID int) string {
 	return fmt.Sprintf("https://t.me/testchan/%d", messageID)
 }
 
-func (p *stubChannelPublisher) PublishArtwork(ctx context.Context, artwork *entity.CachedArtworkData) ([]service.PublishedMediaMeta, error) {
+func (p *stubChannelPublisher) PublishArtwork(ctx context.Context, artwork *entity.CachedArtworkData) ([]service.TelegramPublishedMedia, error) {
 	p.publishCalls.Add(1)
 	p.mu.Lock()
 	started, release := p.publishStarted, p.publishRelease
@@ -178,13 +178,13 @@ func (p *stubChannelPublisher) PublishArtwork(ctx context.Context, artwork *enti
 	if p.failPublish.Load() {
 		return nil, errors.New("simulated telegram failure")
 	}
-	metas := make([]service.PublishedMediaMeta, 0, len(artwork.Pictures))
+	metas := make([]service.TelegramPublishedMedia, 0, len(artwork.Pictures))
 	for i := range artwork.Pictures {
 		msgID := int(p.nextMsgID.Add(1))
-		metas = append(metas, service.PublishedMediaMeta{
+		metas = append(metas, service.TelegramPublishedMedia{
 			MediaType:    service.PublishedMediaTypePhoto,
 			Index:        i,
-			ChannelID:    p.channelID,
+			ChatID:       p.channelID,
 			MessageID:    msgID,
 			MediaGroupID: "mg1",
 			FileID:       fmt.Sprintf("file_%d", msgID),
@@ -199,12 +199,12 @@ func (p *stubChannelPublisher) RefreshCaption(context.Context, *entity.Artwork) 
 	return nil
 }
 
-func (p *stubChannelPublisher) SendToChat(_ context.Context, chatID int64, artwork shared.ArtworkLike) ([]service.PublishedMediaMeta, error) {
+func (p *stubChannelPublisher) SendToChat(_ context.Context, chatID int64, artwork shared.ArtworkLike) ([]service.TelegramPublishedMedia, error) {
 	msgID := int(p.nextMsgID.Add(1))
-	return []service.PublishedMediaMeta{{
+	return []service.TelegramPublishedMedia{{
 		MediaType: service.PublishedMediaTypePhoto,
 		Index:     0,
-		ChannelID: chatID,
+		ChatID:    chatID,
 		MessageID: msgID,
 		FileID:    fmt.Sprintf("file_%d", msgID),
 	}}, nil
@@ -364,7 +364,7 @@ func TestPublishArtwork_SelectionOverridesAndPreservesCache(t *testing.T) {
 		R18:              &r18True,
 		AddTags:          []string{"added_tag"},
 		RemoveTags:       []string{"dropme"},
-		SkipChannel:      false,
+		SkipTelegram:     false,
 	})
 	if err != nil {
 		t.Fatalf("PublishArtwork failed: %v", err)
@@ -372,8 +372,8 @@ func TestPublishArtwork_SelectionOverridesAndPreservesCache(t *testing.T) {
 	if res.SelectedCount != 2 || res.TotalCount != 3 {
 		t.Fatalf("selected=%d total=%d, want 2/3", res.SelectedCount, res.TotalCount)
 	}
-	if !res.ChannelPosted || env.pub.publishCalls.Load() != 1 || env.pub.recaptionCalls.Load() != 1 {
-		t.Fatalf("unexpected channel calls: posted=%v pub=%d recaption=%d", res.ChannelPosted, env.pub.publishCalls.Load(), env.pub.recaptionCalls.Load())
+	if res.Telegram == nil || !res.Telegram.Posted || env.pub.publishCalls.Load() != 1 || env.pub.recaptionCalls.Load() != 1 {
+		t.Fatalf("unexpected telegram calls: tg=%+v pub=%d recaption=%d", res.Telegram, env.pub.publishCalls.Load(), env.pub.recaptionCalls.Load())
 	}
 	if res.Artwork.Title != "Custom Title" || !res.Artwork.R18 {
 		t.Fatalf("overrides not applied: title=%q r18=%v", res.Artwork.Title, res.Artwork.R18)
@@ -537,8 +537,8 @@ func TestPublishArtwork_ChannelIdempotencyFingerprintAndDeleteRotation(t *testin
 	if env.pub.publishCalls.Load() != 0 {
 		t.Fatalf("expected 0 channel calls on fingerprint reuse, got %d", env.pub.publishCalls.Load())
 	}
-	if !res3.ChannelPosted || len(res3.ChannelMessages) == 0 {
-		t.Fatalf("expected reused channel messages, got %+v", res3)
+	if res3.Telegram == nil || !res3.Telegram.Posted || len(res3.Telegram.Messages) == 0 {
+		t.Fatalf("expected reused telegram messages, got %+v", res3)
 	}
 
 	// Verify M2: TryMarkPostingFrom(posted) MUST NOT claim when artwork row exists in DB.
@@ -574,20 +574,20 @@ func TestPublishArtwork_DedupRejectDryRunAndOriginalIndex(t *testing.T) {
 		},
 	}
 
-	// Headless publish (SkipChannel=true) when channel publisher is nil.
+	// Headless publish (SkipTelegram=true) when Telegram publisher is nil.
 	env.serv.SetChannelPublisher(nil)
 	if _, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{SourceURL: url1}); !errors.Is(err, errs.ErrChannelUnavailable) {
 		t.Fatalf("expected ErrChannelUnavailable, got %v", err)
 	}
-	if _, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{SourceURL: url1, SkipChannel: true}); err != nil {
+	if _, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{SourceURL: url1, SkipTelegram: true}); err != nil {
 		t.Fatalf("headless publish failed: %v", err)
 	}
 
 	// Dry-run on an already-posted artwork returns preview + would_conflict=true instead of aborting.
 	dryPosted, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
-		SourceURL:   url1,
-		SkipChannel: true,
-		DryRun:      true,
+		SourceURL:    url1,
+		SkipTelegram: true,
+		DryRun:       true,
 	})
 	if err != nil {
 		t.Fatalf("dry-run on already-posted artwork should not error, got %v", err)
@@ -603,7 +603,7 @@ func TestPublishArtwork_DedupRejectDryRunAndOriginalIndex(t *testing.T) {
 	dryWarn, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
 		SourceURL:             url2,
 		ExcludePictureIndexes: []int{0},
-		SkipChannel:           true,
+		SkipTelegram:          true,
 		DedupPolicy:           service.DedupPolicyWarn,
 		DryRun:                true,
 	})
@@ -627,7 +627,7 @@ func TestPublishArtwork_DedupRejectDryRunAndOriginalIndex(t *testing.T) {
 	dryReject, err := env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
 		SourceURL:             url2,
 		ExcludePictureIndexes: []int{0},
-		SkipChannel:           true,
+		SkipTelegram:          true,
 		DedupPolicy:           service.DedupPolicyReject,
 		DryRun:                true,
 	})
@@ -642,7 +642,7 @@ func TestPublishArtwork_DedupRejectDryRunAndOriginalIndex(t *testing.T) {
 	_, err = env.serv.PublishArtwork(ctx, service.PublishArtworkRequest{
 		SourceURL:             url2,
 		ExcludePictureIndexes: []int{0},
-		SkipChannel:           true,
+		SkipTelegram:          true,
 		DedupPolicy:           service.DedupPolicyReject,
 	})
 	var dupErr *service.DuplicateRejectError
@@ -690,7 +690,7 @@ func TestPublishJobManager_DeterministicDedupAndShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get job failed: %v", err)
 	}
-	if finalJob.Status != service.PublishJobStatusSucceeded || finalJob.ArtworkID == "" || !finalJob.ChannelPosted {
+	if finalJob.Status != service.PublishJobStatusSucceeded || finalJob.ArtworkID == "" || finalJob.Telegram == nil || !finalJob.Telegram.Posted {
 		t.Fatalf("unexpected final job: %+v", finalJob)
 	}
 
@@ -735,8 +735,8 @@ func TestPublishStageErrorSanitizationAndJobFailureDetails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get failed: %v", err)
 	}
-	if got.Status != service.PublishJobStatusFailed || got.ErrorCode != "channel_publish_failed" || got.Stage != service.PublishStageChannelPosting {
-		t.Fatalf("expected channel_publish_failed at channel_posting stage, got %+v", got)
+	if got.Status != service.PublishJobStatusFailed || got.ErrorCode != "telegram_publish_failed" || got.Stage != service.PublishStageTelegramPosting {
+		t.Fatalf("expected telegram_publish_failed at telegram_posting stage, got %+v", got)
 	}
 	if !strings.Contains(got.Error, "simulated telegram failure") {
 		t.Fatalf("expected actionable channel error in job.Error, got %q", got.Error)

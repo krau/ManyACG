@@ -125,17 +125,17 @@ func (p *testChannelPub) BotID() int64     { return 123 }
 func (p *testChannelPub) ChannelMessageURL(messageID int) string {
 	return fmt.Sprintf("https://t.me/c/999/%d", messageID)
 }
-func (p *testChannelPub) PublishArtwork(_ context.Context, aw *entity.CachedArtworkData) ([]service.PublishedMediaMeta, error) {
+func (p *testChannelPub) PublishArtwork(_ context.Context, aw *entity.CachedArtworkData) ([]service.TelegramPublishedMedia, error) {
 	if p.publishErr != nil {
 		return nil, p.publishErr
 	}
-	out := make([]service.PublishedMediaMeta, 0, len(aw.Pictures))
+	out := make([]service.TelegramPublishedMedia, 0, len(aw.Pictures))
 	for i := range aw.Pictures {
 		p.nextID++
-		out = append(out, service.PublishedMediaMeta{
+		out = append(out, service.TelegramPublishedMedia{
 			MediaType:  service.PublishedMediaTypePhoto,
 			Index:      i,
-			ChannelID:  p.ChannelID(),
+			ChatID:     p.ChannelID(),
 			MessageID:  p.nextID,
 			FileID:     fmt.Sprintf("f%d", p.nextID),
 			MessageURL: p.ChannelMessageURL(p.nextID),
@@ -144,9 +144,9 @@ func (p *testChannelPub) PublishArtwork(_ context.Context, aw *entity.CachedArtw
 	return out, nil
 }
 func (p *testChannelPub) RefreshCaption(context.Context, *entity.Artwork) error { return nil }
-func (p *testChannelPub) SendToChat(_ context.Context, chatID int64, _ shared.ArtworkLike) ([]service.PublishedMediaMeta, error) {
+func (p *testChannelPub) SendToChat(_ context.Context, chatID int64, _ shared.ArtworkLike) ([]service.TelegramPublishedMedia, error) {
 	p.nextID++
-	return []service.PublishedMediaMeta{{MediaType: service.PublishedMediaTypePhoto, Index: 0, ChannelID: chatID, MessageID: p.nextID}}, nil
+	return []service.TelegramPublishedMedia{{MediaType: service.PublishedMediaTypePhoto, Index: 0, ChatID: chatID, MessageID: p.nextID}}, nil
 }
 
 func makePNGBytes(t *testing.T, w, h int, seed byte) []byte {
@@ -481,14 +481,14 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 	}
 
 	// 5b. Invalid query parameter on DELETE /cache returns 400 (not 500).
-	badQueryReq := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/artworks/cache?source_url="+url1+"&clear_file_ids=notabool", nil)
+	badQueryReq := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/artworks/cache?source_url="+url1+"&clear_telegram_file_ids=notabool", nil)
 	badQueryReq.Header.Set("X-API-KEY", "key_sudo")
 	badQueryResp, err := adminApp.Test(badQueryReq)
 	if err != nil {
 		t.Fatalf("bad query request failed: %v", err)
 	}
 	if badQueryResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 on invalid clear_file_ids query param, got %d", badQueryResp.StatusCode)
+		t.Fatalf("expected 400 on invalid clear_telegram_file_ids query param, got %d", badQueryResp.StatusCode)
 	}
 
 	// 6. Sync publish (auto_exclude_promo) -> 409 already exists -> Patch -> Reindex 503 -> Delete -> 409 deleted -> force_undelete succeeds.
@@ -502,6 +502,14 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 	pubData := body["data"].(map[string]any)
 	if int(pubData["selected_count"].(float64)) != 1 || int(pubData["total_count"].(float64)) != 2 {
 		t.Fatalf("expected auto_exclude_promo to select 1/2, got %v/%v", pubData["selected_count"], pubData["total_count"])
+	}
+	tgData, ok := pubData["telegram"].(map[string]any)
+	if !ok || tgData["posted"] != true {
+		t.Fatalf("expected nested telegram.posted=true in publish response, got %v", pubData)
+	}
+	tgMsgs := tgData["messages"].([]any)
+	if len(tgMsgs) != 1 || tgMsgs[0].(map[string]any)["chat_id"] == nil {
+		t.Fatalf("expected telegram.messages[0].chat_id, got %v", tgMsgs)
 	}
 	artworkID := pubData["artwork"].(map[string]any)["id"].(string)
 
@@ -550,7 +558,7 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 	if !strings.Contains(body["message"].(string), "chat not found") {
 		t.Fatalf("expected actionable telegram error message, got %v", body)
 	}
-	if errData, ok := body["data"].(map[string]any); !ok || errData["code"] != "channel_publish_failed" || errData["stage"] != "channel_posting" {
+	if errData, ok := body["data"].(map[string]any); !ok || errData["code"] != "telegram_publish_failed" || errData["stage"] != "telegram_posting" {
 		t.Fatalf("unexpected error data: %v", body)
 	}
 	suite.serv.SetChannelPublisher(&testChannelPub{})

@@ -44,10 +44,9 @@ type PublishJob struct {
 	TotalCount        int                  `json:"total_count,omitempty" msgpack:"total_count,omitempty"`
 	SelectedIndexes   []int                `json:"selected_indexes,omitempty" msgpack:"selected_indexes,omitempty"`
 	ExcludedIndexes   []int                `json:"excluded_indexes,omitempty" msgpack:"excluded_indexes,omitempty"`
-	PredictedTags     []string             `json:"predicted_tags,omitempty" msgpack:"predicted_tags,omitempty"`
-	ChannelPosted     bool                 `json:"channel_posted,omitempty" msgpack:"channel_posted,omitempty"`
-	ChannelMessages   []PublishedMediaMeta `json:"channel_messages,omitempty" msgpack:"channel_messages,omitempty"`
-	SimilarPictures   []SimilarPictureHit  `json:"similar_pictures,omitempty" msgpack:"similar_pictures,omitempty"`
+	PredictedTags     []string               `json:"predicted_tags,omitempty" msgpack:"predicted_tags,omitempty"`
+	Telegram          *TelegramPublishResult `json:"telegram,omitempty" msgpack:"telegram,omitempty"`
+	SimilarPictures   []SimilarPictureHit    `json:"similar_pictures,omitempty" msgpack:"similar_pictures,omitempty"`
 	Warnings          []string             `json:"warnings,omitempty" msgpack:"warnings,omitempty"`
 	Error             string               `json:"error,omitempty" msgpack:"error,omitempty"`
 	ErrorCode         string               `json:"error_code,omitempty" msgpack:"error_code,omitempty"`
@@ -282,8 +281,7 @@ func (m *PublishJobManager) runJob(initial *PublishJob, sourceURL string, req Pu
 		job.SelectedIndexes = res.SelectedIndexes
 		job.ExcludedIndexes = res.ExcludedIndexes
 		job.PredictedTags = res.PredictedTags
-		job.ChannelPosted = res.ChannelPosted
-		job.ChannelMessages = res.ChannelMessages
+		job.Telegram = res.Telegram
 		job.SimilarPictures = res.SimilarPictures
 		job.Warnings = res.Warnings
 	}
@@ -331,7 +329,7 @@ func classifyPublishError(err error) string {
 	case errors.Is(err, errs.ErrArtworkDuplicate):
 		return "duplicate_rejected"
 	case errors.Is(err, errs.ErrChannelUnavailable):
-		return "channel_unavailable"
+		return "telegram_unavailable"
 	case errors.Is(err, errs.ErrInvalidPictureSelection):
 		return "invalid_picture_selection"
 	case errors.Is(err, errs.ErrUnsupportedSource):
@@ -358,7 +356,7 @@ func safePublishJobError(err error, code string) string {
 		return "artwork has been deleted"
 	case "duplicate_rejected":
 		return err.Error()
-	case "channel_unavailable":
+	case "telegram_unavailable":
 		return "telegram channel publisher is not available"
 	case "invalid_picture_selection", "unsupported_source":
 		return err.Error()

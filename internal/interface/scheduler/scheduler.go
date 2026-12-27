@@ -92,12 +92,12 @@ func StartPoster(ctx context.Context, cfg runtimecfg.SchedulerConfig, serv *serv
 				continue
 			}
 
-			skipChannel := cfg.SkipChannel || !serv.ChannelPublisherAvailable()
+			skipTelegram := cfg.SkipTelegram || !serv.ChannelPublisherAvailable()
 			res, err := serv.PublishArtwork(ctx, service.PublishArtworkRequest{
 				SourceURL:        exist.SourceURL,
 				AutoExcludePromo: cfg.AutoExcludePromo,
 				DedupPolicy:      dedupPolicy,
-				SkipChannel:      skipChannel,
+				SkipTelegram:     skipTelegram,
 			})
 			if err != nil {
 				switch {
@@ -115,10 +115,11 @@ func StartPoster(ctx context.Context, cfg runtimecfg.SchedulerConfig, serv *serv
 			if onPublished != nil {
 				onPublished(ctx, res)
 			}
+			telegramPosted := res.Telegram != nil && res.Telegram.Posted
 			log.Info("posted artwork",
 				"url", exist.SourceURL,
 				"artwork_id", res.Artwork.ID.Hex(),
-				"channel_posted", res.ChannelPosted,
+				"telegram_posted", telegramPosted,
 				"similar_hits", len(res.SimilarPictures),
 			)
 		}

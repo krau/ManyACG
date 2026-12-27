@@ -26,13 +26,13 @@ import (
 type PublishStage string
 
 const (
-	PublishStageFetching       PublishStage = "fetching"
-	PublishStageDeduping       PublishStage = "deduping"
-	PublishStageStoring        PublishStage = "storing"
-	PublishStageTagging        PublishStage = "tagging"
-	PublishStageChannelPosting PublishStage = "channel_posting"
-	PublishStageCreating       PublishStage = "creating"
-	PublishStageRecaptioning   PublishStage = "recaptioning"
+	PublishStageFetching             PublishStage = "fetching"
+	PublishStageDeduping             PublishStage = "deduping"
+	PublishStageStoring              PublishStage = "storing"
+	PublishStageTagging              PublishStage = "tagging"
+	PublishStageTelegramPosting      PublishStage = "telegram_posting"
+	PublishStageCreating             PublishStage = "creating"
+	PublishStageTelegramRecaptioning PublishStage = "telegram_recaptioning"
 )
 
 type PublishedMediaType string
@@ -43,26 +43,36 @@ const (
 	PublishedMediaTypeVideo  PublishedMediaType = "video"
 )
 
-type PublishedMediaMeta struct {
+type TelegramPublishedMedia struct {
 	MediaType    PublishedMediaType `json:"media_type" msgpack:"media_type"`
 	Index        int                `json:"index" msgpack:"index"`
-	ChannelID    int64              `json:"channel_id" msgpack:"channel_id"`
+	ChatID       int64              `json:"chat_id" msgpack:"chat_id"`
 	MessageID    int                `json:"message_id" msgpack:"message_id"`
 	MediaGroupID string             `json:"media_group_id,omitempty" msgpack:"media_group_id,omitempty"`
 	FileID       string             `json:"file_id,omitempty" msgpack:"file_id,omitempty"`
 	MessageURL   string             `json:"message_url,omitempty" msgpack:"message_url,omitempty"`
 }
 
-// ChannelPublisher abstracts optional channel broadcasting (e.g. Telegram channel)
+type TelegramPublishResult struct {
+	Posted   bool                     `json:"posted" msgpack:"posted"`
+	Messages []TelegramPublishedMedia `json:"messages,omitempty" msgpack:"messages,omitempty"`
+}
+
+type TelegramSimilarPictureRef struct {
+	MessageID  int    `json:"message_id,omitempty" msgpack:"message_id,omitempty"`
+	MessageURL string `json:"message_url,omitempty" msgpack:"message_url,omitempty"`
+}
+
+// ChannelPublisher abstracts optional Telegram channel broadcasting
 // so core publishing remains independent of any transport/chat SDK.
 type ChannelPublisher interface {
 	Available() bool
 	ChannelID() int64
 	BotID() int64
 	ChannelMessageURL(messageID int) string
-	PublishArtwork(ctx context.Context, artwork *entity.CachedArtworkData) ([]PublishedMediaMeta, error)
+	PublishArtwork(ctx context.Context, artwork *entity.CachedArtworkData) ([]TelegramPublishedMedia, error)
 	RefreshCaption(ctx context.Context, artwork *entity.Artwork) error
-	SendToChat(ctx context.Context, chatID int64, artwork shared.ArtworkLike) ([]PublishedMediaMeta, error)
+	SendToChat(ctx context.Context, chatID int64, artwork shared.ArtworkLike) ([]TelegramPublishedMedia, error)
 }
 
 type DedupPolicy string
@@ -117,7 +127,7 @@ type PublishArtworkRequest struct {
 	// Pipeline switches.
 	ForceUndelete bool
 	SkipTagging   bool
-	SkipChannel   bool
+	SkipTelegram  bool
 	SkipDedup     bool
 	DedupPolicy   DedupPolicy
 	DedupMinScore float32
@@ -130,16 +140,15 @@ type SimilarPictureHit struct {
 	// SourcePictureIndex is the 0-based index in the original cached artwork.
 	SourcePictureIndex uint `json:"source_picture_index" msgpack:"source_picture_index"`
 	// PublishedPictureIndex is the 0-based index after picture selection filtering.
-	PublishedPictureIndex uint    `json:"published_picture_index" msgpack:"published_picture_index"`
-	MatchedArtworkID      string  `json:"matched_artwork_id" msgpack:"matched_artwork_id"`
-	MatchedPictureID      string  `json:"matched_picture_id" msgpack:"matched_picture_id"`
-	MatchedTitle          string  `json:"matched_title" msgpack:"matched_title"`
-	MatchedSourceURL      string  `json:"matched_source_url" msgpack:"matched_source_url"`
-	MatchedOrderIndex     uint    `json:"matched_order_index" msgpack:"matched_order_index"`
-	ChannelMessageID      int     `json:"channel_message_id,omitempty" msgpack:"channel_message_id,omitempty"`
-	ChannelMessageURL     string  `json:"channel_message_url,omitempty" msgpack:"channel_message_url,omitempty"`
-	Score                 float32 `json:"score" msgpack:"score"`
-	Source                string  `json:"source" msgpack:"source"`
+	PublishedPictureIndex uint                       `json:"published_picture_index" msgpack:"published_picture_index"`
+	MatchedArtworkID      string                     `json:"matched_artwork_id" msgpack:"matched_artwork_id"`
+	MatchedPictureID      string                     `json:"matched_picture_id" msgpack:"matched_picture_id"`
+	MatchedTitle          string                     `json:"matched_title" msgpack:"matched_title"`
+	MatchedSourceURL      string                     `json:"matched_source_url" msgpack:"matched_source_url"`
+	MatchedOrderIndex     uint                       `json:"matched_order_index" msgpack:"matched_order_index"`
+	Telegram              *TelegramSimilarPictureRef `json:"telegram,omitempty" msgpack:"telegram,omitempty"`
+	Score                 float32                    `json:"score" msgpack:"score"`
+	Source                string                     `json:"source" msgpack:"source"`
 }
 
 type PublishArtworkResult struct {
@@ -150,8 +159,7 @@ type PublishArtworkResult struct {
 	SelectedIndexes   []int // 0-based selected indexes in the original cached artwork
 	ExcludedIndexes   []int // 0-based excluded indexes in the original cached artwork
 	PredictedTags     []string
-	ChannelPosted     bool
-	ChannelMessages   []PublishedMediaMeta
+	Telegram          *TelegramPublishResult
 	SimilarPictures   []SimilarPictureHit
 	Warnings          []string
 	DryRun            bool
@@ -383,10 +391,10 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 	// Apply metadata overrides.
 	applyMetadataOverrides(work, req, exprReverseR18)
 
-	// Check channel publisher availability.
+	// Check Telegram publisher availability.
 	pub := s.ChannelPublisher()
-	wantChannel := !req.SkipChannel
-	if !req.DryRun && wantChannel && (pub == nil || !pub.Available()) {
+	wantTelegram := !req.SkipTelegram
+	if !req.DryRun && wantTelegram && (pub == nil || !pub.Available()) {
 		return nil, errs.ErrChannelUnavailable
 	}
 
@@ -422,8 +430,8 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 				result.ConflictCode = "deleted"
 			}
 		}
-		if wantChannel && (pub == nil || !pub.Available()) {
-			result.Warnings = append(result.Warnings, "telegram channel publisher is not available; set skip_channel=true for real publish")
+		if wantTelegram && (pub == nil || !pub.Available()) {
+			result.Warnings = append(result.Warnings, "telegram channel publisher is not available; set skip_telegram=true for real publish")
 		}
 		if policy != DedupPolicyIgnore && len(work.Pictures) > 0 {
 			req.Hooks.stage(PublishStageDeduping, "正在预检重复图片...")
@@ -723,27 +731,31 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 	s.mergeAndSaveCachedArtwork(storageSaveCtx, sourceURL, work, false)
 	storageSaveCancel()
 
-	// Stage: Optional channel broadcast with fingerprint-verified idempotency.
-	if wantChannel {
-		req.Hooks.stage(PublishStageChannelPosting, "正在发布到频道...")
+	// Stage: Optional Telegram channel broadcast with fingerprint-verified idempotency.
+	if wantTelegram {
+		req.Hooks.stage(PublishStageTelegramPosting, "正在发布到频道...")
 		fp := channelPublishFingerprint(work, pub.ChannelID())
 		if existingMsgs, ok := existingChannelMessages(work, pub, fp); ok {
-			result.ChannelPosted = true
-			result.ChannelMessages = existingMsgs
-			result.Warnings = append(result.Warnings, "reused existing channel messages from previous attempt")
-			log.Info("reusing existing channel messages for retry", "url", sourceURL, "count", len(existingMsgs))
+			result.Telegram = &TelegramPublishResult{
+				Posted:   true,
+				Messages: existingMsgs,
+			}
+			result.Warnings = append(result.Warnings, "reused existing telegram channel messages from previous attempt")
+			log.Info("reusing existing telegram channel messages for retry", "url", sourceURL, "count", len(existingMsgs))
 		} else {
 			metas, err := pub.PublishArtwork(ctx, work)
 			if err != nil {
-				return nil, newPublishStageError(PublishStageChannelPosting, "channel_publish_failed", "publish artwork to channel failed", err)
+				return nil, newPublishStageError(PublishStageTelegramPosting, "telegram_publish_failed", "publish artwork to telegram channel failed", err)
 			}
 			if len(metas) == 0 {
-				return nil, newPublishStageError(PublishStageChannelPosting, "channel_publish_failed", "channel publisher returned no messages", nil)
+				return nil, newPublishStageError(PublishStageTelegramPosting, "telegram_publish_failed", "telegram publisher returned no messages", nil)
 			}
 			applyPublishedMediaMeta(work, pub.BotID(), metas)
 			work.ChannelPublishFingerprint = fp
-			result.ChannelPosted = true
-			result.ChannelMessages = metas
+			result.Telegram = &TelegramPublishResult{
+				Posted:   true,
+				Messages: metas,
+			}
 			// Persist TelegramInfo + fingerprint with a detached timeout context so cancellation
 			// right after channel broadcast cannot drop idempotency metadata.
 			metaSaveCtx, metaSaveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -773,11 +785,11 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 	result.Artwork = createdEnt
 	result.PublishStatus = "posted"
 
-	// Stage: Recaption channel message with canonical artwork ID and resolved tags.
-	if result.ChannelPosted && pub != nil && pub.Available() {
-		req.Hooks.stage(PublishStageRecaptioning, "正在更新频道消息描述...")
+	// Stage: Recaption Telegram channel message with canonical artwork ID and resolved tags.
+	if result.Telegram != nil && result.Telegram.Posted && pub != nil && pub.Available() {
+		req.Hooks.stage(PublishStageTelegramRecaptioning, "正在更新频道消息描述...")
 		if err := pub.RefreshCaption(ctx, createdEnt); err != nil && !errors.Is(err, errs.ErrArtworkNotInChannel) {
-			warn := fmt.Sprintf("recaption channel message failed: %v", err)
+			warn := fmt.Sprintf("recaption telegram channel message failed: %v", err)
 			log.Warn("failed to recaption posted artwork message", "url", sourceURL, "err", err)
 			result.Warnings = append(result.Warnings, warn)
 		}
@@ -930,8 +942,10 @@ func (s *Service) searchSimilarForPicture(
 		}
 		if pub != nil && pub.Available() {
 			if msgID := h.Picture.TelegramInfo.Data().MessageID(pub.ChannelID()); msgID != 0 {
-				item.ChannelMessageID = msgID
-				item.ChannelMessageURL = pub.ChannelMessageURL(msgID)
+				item.Telegram = &TelegramSimilarPictureRef{
+					MessageID:  msgID,
+					MessageURL: pub.ChannelMessageURL(msgID),
+				}
 			}
 		}
 		out = append(out, item)
@@ -1051,7 +1065,7 @@ func channelPublishFingerprint(work *entity.CachedArtworkData, channelID int64) 
 	return strutil.MD5Hash(b.String())
 }
 
-func existingChannelMessages(work *entity.CachedArtworkData, pub ChannelPublisher, expectedFingerprint string) ([]PublishedMediaMeta, bool) {
+func existingChannelMessages(work *entity.CachedArtworkData, pub ChannelPublisher, expectedFingerprint string) ([]TelegramPublishedMedia, bool) {
 	if pub == nil || !pub.Available() || pub.ChannelID() == 0 {
 		return nil, false
 	}
@@ -1069,17 +1083,17 @@ func existingChannelMessages(work *entity.CachedArtworkData, pub ChannelPublishe
 		return nil, false
 	}
 
-	metas := make([]PublishedMediaMeta, 0, total)
+	metas := make([]TelegramPublishedMedia, 0, total)
 	for i, pic := range work.Pictures {
 		msgID := pic.TelegramInfo.MessageID(channelID)
 		if msgID == 0 {
 			return nil, false
 		}
 		msg := pic.TelegramInfo.Messages[channelID]
-		metas = append(metas, PublishedMediaMeta{
+		metas = append(metas, TelegramPublishedMedia{
 			MediaType:    PublishedMediaTypePhoto,
 			Index:        i,
-			ChannelID:    channelID,
+			ChatID:       channelID,
 			MessageID:    msgID,
 			MediaGroupID: msg.MediaGroupID,
 			FileID:       pic.TelegramInfo.PhotoFileID(botID),
@@ -1093,10 +1107,10 @@ func existingChannelMessages(work *entity.CachedArtworkData, pub ChannelPublishe
 				return nil, false
 			}
 			msg := u.TelegramInfo.Messages[channelID]
-			metas = append(metas, PublishedMediaMeta{
+			metas = append(metas, TelegramPublishedMedia{
 				MediaType:    PublishedMediaTypeUgoira,
 				Index:        i,
-				ChannelID:    channelID,
+				ChatID:       channelID,
 				MessageID:    msgID,
 				MediaGroupID: msg.MediaGroupID,
 				FileID:       u.TelegramInfo.VideoFileID(botID),
@@ -1110,10 +1124,10 @@ func existingChannelMessages(work *entity.CachedArtworkData, pub ChannelPublishe
 			return nil, false
 		}
 		msg := v.TelegramInfo.Messages[channelID]
-		metas = append(metas, PublishedMediaMeta{
+		metas = append(metas, TelegramPublishedMedia{
 			MediaType:    PublishedMediaTypeVideo,
 			Index:        i,
-			ChannelID:    channelID,
+			ChatID:       channelID,
 			MessageID:    msgID,
 			MediaGroupID: msg.MediaGroupID,
 			FileID:       v.TelegramInfo.VideoFileID(botID),
@@ -1123,7 +1137,7 @@ func existingChannelMessages(work *entity.CachedArtworkData, pub ChannelPublishe
 	return metas, true
 }
 
-func applyPublishedMediaMeta(work *entity.CachedArtworkData, botID int64, metas []PublishedMediaMeta) {
+func applyPublishedMediaMeta(work *entity.CachedArtworkData, botID int64, metas []TelegramPublishedMedia) {
 	for _, meta := range metas {
 		switch meta.MediaType {
 		case PublishedMediaTypePhoto:
@@ -1131,7 +1145,7 @@ func applyPublishedMediaMeta(work *entity.CachedArtworkData, botID int64, metas 
 				continue
 			}
 			tg := work.Pictures[meta.Index].TelegramInfo
-			tg.SetMessage(meta.ChannelID, meta.MessageID, meta.MediaGroupID)
+			tg.SetMessage(meta.ChatID, meta.MessageID, meta.MediaGroupID)
 			if botID != 0 && meta.FileID != "" {
 				tg.SetFileID(botID, shared.TelegramMediaTypePhoto, meta.FileID)
 			}
@@ -1141,7 +1155,7 @@ func applyPublishedMediaMeta(work *entity.CachedArtworkData, botID int64, metas 
 				continue
 			}
 			tg := work.UgoiraMetas[meta.Index].TelegramInfo
-			tg.SetMessage(meta.ChannelID, meta.MessageID, meta.MediaGroupID)
+			tg.SetMessage(meta.ChatID, meta.MessageID, meta.MediaGroupID)
 			if botID != 0 && meta.FileID != "" {
 				tg.SetFileID(botID, shared.TelegramMediaTypeVideo, meta.FileID)
 			}
@@ -1151,7 +1165,7 @@ func applyPublishedMediaMeta(work *entity.CachedArtworkData, botID int64, metas 
 				continue
 			}
 			tg := work.Videos[meta.Index].TelegramInfo
-			tg.SetMessage(meta.ChannelID, meta.MessageID, meta.MediaGroupID)
+			tg.SetMessage(meta.ChatID, meta.MessageID, meta.MediaGroupID)
 			if botID != 0 && meta.FileID != "" {
 				tg.SetFileID(botID, shared.TelegramMediaTypeVideo, meta.FileID)
 			}
@@ -1256,7 +1270,7 @@ func (s *Service) mergeAndSaveCachedArtwork(ctx context.Context, sourceURL strin
 
 // MergeCachedArtworkTelegramFileIDs writes Telegram FileIDs returned by a full-artwork send
 // back into CachedArtwork so subsequent sends or publishes can reuse uploaded media.
-func (s *Service) MergeCachedArtworkTelegramFileIDs(ctx context.Context, sourceURL string, botID int64, metas []PublishedMediaMeta) error {
+func (s *Service) MergeCachedArtworkTelegramFileIDs(ctx context.Context, sourceURL string, botID int64, metas []TelegramPublishedMedia) error {
 	if botID == 0 || len(metas) == 0 {
 		return nil
 	}

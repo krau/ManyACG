@@ -91,7 +91,7 @@ type SchedulerConfig struct {
 	Limit            int    `toml:"limit" mapstructure:"limit" json:"limit" yaml:"limit"` // 0 or negative means no limit
 	DedupPolicy      string `toml:"dedup_policy" mapstructure:"dedup_policy" json:"dedup_policy" yaml:"dedup_policy"`
 	AutoExcludePromo bool   `toml:"auto_exclude_promo" mapstructure:"auto_exclude_promo" json:"auto_exclude_promo" yaml:"auto_exclude_promo"`
-	SkipChannel      bool   `toml:"skip_channel" mapstructure:"skip_channel" json:"skip_channel" yaml:"skip_channel"`
+	SkipTelegram     bool   `toml:"skip_telegram" mapstructure:"skip_telegram" json:"skip_telegram" yaml:"skip_telegram"`
 }
 
 func (c SchedulerConfig) Validate() error {
@@ -243,7 +243,7 @@ func loadConfig() Config {
 
 		"scheduler.dedup_policy":       "warn",
 		"scheduler.auto_exclude_promo": false,
-		"scheduler.skip_channel":       false,
+		"scheduler.skip_telegram":      false,
 
 		"storage.telegram.api_url":             "https://api.telegram.org",
 		"storage.telegram.retry.max_attempts":  50,
