@@ -33,9 +33,6 @@ func HandleSendArtworkInfoByTelegramBot(ctx fiber.Ctx) error {
 	if sourceURL == "" {
 		return common.NewError(fiber.StatusBadRequest, "no valid source url found")
 	}
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
-		return err
-	}
 	// current implement of SendArtworkInfo use a buffered channel, so it will return immediately and run in the background.
 	// thus we should use context.Background() here.
 	go bot.SendArtworkInfo(context.Background(), sourceURL, req.ChatID, req.AppendCaption)
@@ -115,9 +112,6 @@ func HandleSendtoChatByTelegramBot(ctx fiber.Ctx) error {
 		if existing != nil {
 			sendTarget = existing
 		}
-	}
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
-		return err
 	}
 
 	metas, err := pub.SendToChat(ctx.Context(), req.ChatID, sendTarget)

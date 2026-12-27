@@ -185,9 +185,6 @@ func HandleFetchArtwork(ctx fiber.Ctx) error {
 			return common.NewError(fiber.StatusForbidden, "refresh=true requires permission: "+shared.PermissionEditArtwork.String())
 		}
 	}
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
-		return err
-	}
 
 	if req.Refresh {
 		if err := serv.DeleteCachedArtworkByURL(requestCtx, sourceURL); err != nil && !errors.Is(err, errs.ErrRecordNotFound) {

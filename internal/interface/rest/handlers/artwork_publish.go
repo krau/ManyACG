@@ -160,10 +160,6 @@ func HandleGetCachedArtworkPicture(ctx fiber.Ctx) error {
 		return common.NewError(fiber.StatusBadRequest, "size must be thumb, regular, or original")
 	}
 
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
-		return err
-	}
-
 	reader, mimeStr, err := serv.GetCachedPicturePreviewFile(safeCtx, data.Pictures[idx], size)
 	if err != nil {
 		return err
@@ -267,10 +263,6 @@ func HandleDedupArtwork(ctx fiber.Ctx) error {
 			return common.NewError(fiber.StatusBadRequest, "uploaded image dimensions exceed maximum allowed pixel count")
 		}
 
-		if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
-			return err
-		}
-
 		rawHits, err := serv.SearchPicturesByPhashOrImage(safeCtx, raw, "", 10, limit, minScore)
 		if err != nil {
 			return err
@@ -320,9 +312,6 @@ func HandleDedupArtwork(ctx fiber.Ctx) error {
 		return err
 	}
 	if err := validateMinScore("min_score", req.MinScore); err != nil {
-		return err
-	}
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
 		return err
 	}
 
@@ -477,23 +466,6 @@ func HandlePublishArtwork(ctx fiber.Ctx) error {
 		if !ok || jobMgr == nil {
 			return common.NewError(fiber.StatusServiceUnavailable, "async publish job manager is not enabled")
 		}
-		// Deduplicated retries for an already in-flight URL return the existing job without burning quota.
-		if existingJob, found := jobMgr.InFlightJob(requestCtx, sourceURL); found {
-			return ctx.Status(fiber.StatusAccepted).JSON(&common.Response[*ResponsePublishJobSubmitted]{
-				Status:  fiber.StatusAccepted,
-				Message: "accepted",
-				Data: &ResponsePublishJobSubmitted{
-					JobID:        existingJob.ID,
-					SourceURL:    existingJob.SourceURL,
-					Status:       existingJob.Status,
-					Deduplicated: true,
-					PollURL:      fmt.Sprintf("/api/v1/admin/artworks/publish/jobs/%s", existingJob.ID),
-				},
-			})
-		}
-		if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
-			return err
-		}
 		job, deduped, err := jobMgr.Submit(requestCtx, publishReq)
 		if err != nil {
 			return mapPublishError(err)
@@ -511,9 +483,6 @@ func HandlePublishArtwork(ctx fiber.Ctx) error {
 		})
 	}
 
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
-		return err
-	}
 	res, err := serv.PublishArtwork(safeCtx, publishReq)
 	if err != nil {
 		return mapPublishError(err)

@@ -329,15 +329,15 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 	}, true)
 	ctx := context.Background()
 
-	_, err := suite.serv.CreateApiKey(ctx, "key_fetch_only", 1, []shared.Permission{shared.PermissionFetchArtwork}, "fetch only")
+	_, err := suite.serv.CreateApiKey(ctx, "key_fetch_only", []shared.Permission{shared.PermissionFetchArtwork}, "fetch only")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = suite.serv.CreateApiKey(ctx, "key_post_one", 1, []shared.Permission{shared.PermissionPostArtwork}, "post quota 1")
+	_, err = suite.serv.CreateApiKey(ctx, "key_post_only", []shared.Permission{shared.PermissionPostArtwork}, "post only")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = suite.serv.CreateApiKey(ctx, "key_sudo", 0, []shared.Permission{shared.PermissionSudo}, "agent sudo")
+	_, err = suite.serv.CreateApiKey(ctx, "key_sudo", []shared.Permission{shared.PermissionSudo}, "agent sudo")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -589,8 +589,8 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 		t.Fatalf("expected 200 on force_undelete republish, got %d: %v", resp.StatusCode, body)
 	}
 
-	// 7. Quota=1 async submit succeeds AND polling GET /publish/jobs/:id STILL succeeds (no lockout!).
-	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_post_one", false, map[string]any{
+	// 7. Async submit and job polling succeed with post_artwork permission.
+	resp, body = doJSON(adminApp, http.MethodPost, "/api/v1/admin/artworks/publish", "key_post_only", false, map[string]any{
 		"source_url": url2,
 		"async":      true,
 	})
@@ -600,9 +600,9 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 	jobID := body["data"].(map[string]any)["job_id"].(string)
 	suite.jobMgr.Wait(5 * time.Second)
 
-	resp, body = doJSON(adminApp, http.MethodGet, "/api/v1/admin/artworks/publish/jobs/"+jobID, "key_post_one", false, nil)
+	resp, body = doJSON(adminApp, http.MethodGet, "/api/v1/admin/artworks/publish/jobs/"+jobID, "key_post_only", false, nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 polling job even after quota=1 exhausted, got %d: %v", resp.StatusCode, body)
+		t.Fatalf("expected 200 polling job, got %d: %v", resp.StatusCode, body)
 	}
 	if body["data"].(map[string]any)["status"] != string(service.PublishJobStatusSucceeded) {
 		t.Fatalf("expected job succeeded, got %v", body)

@@ -58,9 +58,6 @@ func HandlePatchArtwork(ctx fiber.Ctx) error {
 	if _, err := serv.GetArtworkByID(ctx.RequestCtx(), id); err != nil {
 		return err
 	}
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
-		return err
-	}
 
 	res, err := serv.PatchArtwork(ctx.Context(), id, service.ArtworkPatchRequest{
 		Title:       req.Title,
@@ -95,9 +92,6 @@ func HandleDeleteArtwork(ctx fiber.Ctx) error {
 	if _, err := serv.GetArtworkByID(ctx.RequestCtx(), id); err != nil {
 		return err
 	}
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
-		return err
-	}
 
 	warnings, err := serv.DeleteArtworkWithFiles(ctx.Context(), id, recordDeleted)
 	if err != nil {
@@ -129,9 +123,6 @@ func HandleDeleteArtworkPicture(ctx fiber.Ctx) error {
 	if pic.ArtworkID != artworkID {
 		return common.NewError(fiber.StatusNotFound, "picture not found in artwork")
 	}
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
-		return err
-	}
 
 	warnings, err := serv.DeleteArtworkPictureWithFiles(ctx.Context(), artworkID, pictureID)
 	if err != nil {
@@ -156,9 +147,6 @@ func HandleAutoTagArtwork(ctx fiber.Ctx) error {
 		return common.NewError(fiber.StatusServiceUnavailable, "tagging service is not enabled")
 	}
 	if _, err := serv.GetArtworkByID(ctx.RequestCtx(), id); err != nil {
-		return err
-	}
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
 		return err
 	}
 
@@ -188,9 +176,6 @@ func HandleReindexArtwork(ctx fiber.Ctx) error {
 	if _, err := serv.GetArtworkByID(ctx.RequestCtx(), id); err != nil {
 		return err
 	}
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
-		return err
-	}
 
 	if err := serv.ReIndexArtworks(ctx.Context(), []ouid.OUID{id}); err != nil {
 		if errors.Is(err, errs.ErrSearchEngineNotEnabled) {
@@ -214,9 +199,6 @@ func HandleRecaptionArtwork(ctx fiber.Ctx) error {
 		return common.NewError(fiber.StatusServiceUnavailable, "telegram channel publisher is not available")
 	}
 	if _, err := serv.GetArtworkByID(ctx.RequestCtx(), id); err != nil {
-		return err
-	}
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
 		return err
 	}
 
@@ -265,9 +247,6 @@ func HandleRefreshArtworkCache(ctx fiber.Ctx) error {
 	}
 	sourceURL, err := resolveSourceURL(ctx.RequestCtx(), serv, store, req.SourceURL, req.CacheID)
 	if err != nil {
-		return err
-	}
-	if err := common.ConsumeAPIKeyQuota(ctx); err != nil {
 		return err
 	}
 

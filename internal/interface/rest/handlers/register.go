@@ -65,7 +65,7 @@ func RegisterAdmin(admin fiber.Router, cfg runtimecfg.RestConfig, hasTelegramBot
 	artworks.Delete("/cache", common.RequireAPIKey(shared.PermissionEditArtwork), HandleRefreshArtworkCache)
 	artworks.Post("/dedup", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleDedupArtwork)
 	artworks.Post("/publish", common.RequireAPIKey(shared.PermissionPostArtwork), HandlePublishArtwork)
-	artworks.Get("/publish/jobs/:job_id", common.RequireAPIKeyAllowExhausted(shared.PermissionPostArtwork), HandleGetPublishJob)
+	artworks.Get("/publish/jobs/:job_id", common.RequireAPIKey(shared.PermissionPostArtwork), HandleGetPublishJob)
 
 	artworks.Patch("/:id", common.RequireAPIKey(shared.PermissionEditArtwork), HandlePatchArtwork)
 	artworks.Delete("/:id", common.RequireAPIKey(shared.PermissionDeleteArtwork), HandleDeleteArtwork)

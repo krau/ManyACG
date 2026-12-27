@@ -23,31 +23,6 @@ func TestParsePermissionList(t *testing.T) {
 	}
 }
 
-func TestComputeUpdatedQuotaSafety(t *testing.T) {
-	// Reducing quota=10 by -10 must NOT accidentally grant unlimited (0).
-	if _, err := computeUpdatedQuota(10, -10, false, false); err == nil {
-		t.Fatal("expected error when delta reduces quota to 0")
-	}
-	// Delta on unlimited key must require --set.
-	if _, err := computeUpdatedQuota(0, 10, false, false); err == nil {
-		t.Fatal("expected error adding delta onto unlimited key")
-	}
-	// Normal positive/negative delta works.
-	if got, err := computeUpdatedQuota(10, 5, false, false); err != nil || got != 15 {
-		t.Fatalf("got %d err=%v, want 15", got, err)
-	}
-	if got, err := computeUpdatedQuota(10, -3, false, false); err != nil || got != 7 {
-		t.Fatalf("got %d err=%v, want 7", got, err)
-	}
-	// --set and --unlimited work explicitly.
-	if got, err := computeUpdatedQuota(0, 25, true, false); err != nil || got != 25 {
-		t.Fatalf("got %d err=%v, want 25", got, err)
-	}
-	if got, err := computeUpdatedQuota(25, 0, false, true); err != nil || got != 0 {
-		t.Fatalf("got %d err=%v, want 0", got, err)
-	}
-}
-
 func TestValidateCustomGenerateAndMaskAPIKey(t *testing.T) {
 	k, err := generateAPIKey()
 	if err != nil {
