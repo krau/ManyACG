@@ -76,6 +76,8 @@ func RegisterAdmin(admin fiber.Router, cfg runtimecfg.RestConfig, hasTelegramBot
 	if hasTelegramBot {
 		tg := admin.Group("/telegram")
 		tg.Post("/artworks/:id/recaption", common.RequireAPIKey(shared.PermissionEditArtwork), HandleRecaptionArtwork)
+		tg.Delete("/artworks/:id/messages", common.RequireAPIKey(shared.PermissionDeleteArtwork), HandleDeleteArtworkTelegramMessages)
+		tg.Delete("/messages", common.RequireAPIKey(shared.PermissionDeleteArtwork), HandleDeleteTelegramMessages)
 		tg.Post("/send_artwork_info", common.RequireAPIKey(shared.PermissionSendArtworkInfo), HandleAdminSendArtworkInfoByTelegramBot)
 		tg.Post("/sendto", common.RequireAPIKey(shared.PermissionPostArtwork), HandleSendtoChatByTelegramBot)
 	}

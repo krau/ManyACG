@@ -206,3 +206,130 @@ func HandleSendtoChatByTelegramBot(ctx fiber.Ctx) error {
 		Messages:      metas,
 	}))
 }
+
+const maxDeleteTelegramMessages = 10
+
+type RequestDeleteTelegramMessages struct {
+	ChatID     int64 `json:"chat_id"`
+	MessageIDs []int `json:"message_ids"`
+}
+
+func HandleDeleteTelegramMessages(ctx fiber.Ctx) error {
+	req := new(RequestDeleteTelegramMessages)
+	hasBody, err := decodeStrictOptionalJSON(ctx.Body(), req)
+	if err != nil {
+		return err
+	}
+	if !hasBody {
+		return common.NewError(fiber.StatusBadRequest, "JSON request body is required")
+	}
+	if req.ChatID == 0 {
+		return common.NewError(fiber.StatusBadRequest, "chat_id is required")
+	}
+	if len(req.MessageIDs) == 0 {
+		return common.NewError(fiber.StatusBadRequest, "message_ids is required")
+	}
+	if len(req.MessageIDs) > maxDeleteTelegramMessages {
+		return common.NewError(fiber.StatusBadRequest, "message_ids must contain at most 10 items")
+	}
+	for _, mid := range req.MessageIDs {
+		if mid <= 0 {
+			return common.NewError(fiber.StatusBadRequest, "message_ids must contain only positive integers")
+		}
+	}
+
+	serv := common.MustGetState[*service.Service](ctx, common.StateKeyService)
+	if serv.ChannelPublisher() == nil {
+		return common.NewErrorWithData(
+			fiber.StatusServiceUnavailable,
+			"telegram bot is not enabled on this node",
+			map[string]any{"code": "telegram_unavailable"},
+		)
+	}
+
+	res, err := serv.DeleteTelegramMessages(ctx.Context(), req.ChatID, req.MessageIDs)
+	if err != nil {
+		switch {
+		case errors.Is(err, errs.ErrChannelUnavailable):
+			return common.NewErrorWithData(
+				fiber.StatusServiceUnavailable,
+				"telegram bot is not enabled on this node",
+				map[string]any{"code": "telegram_unavailable"},
+			)
+		default:
+			if se, ok := errors.AsType[*service.PublishStageError](err); ok {
+				log.Warn("delete telegram messages failed", "chat_id", req.ChatID, "stage", se.Stage, "code", se.Code, "reason", se.Message)
+				return common.NewErrorWithData(
+					fiber.StatusBadGateway,
+					se.Message,
+					stageErrorResponseData(se),
+				)
+			}
+			return err
+		}
+	}
+	keyID := ""
+	if keyEnt := common.GetAuthenticatedAPIKey(ctx); keyEnt != nil {
+		keyID = keyEnt.ID.Hex()
+	}
+	log.Info("deleted telegram messages via admin api", "api_key_id", keyID, "chat_id", res.ChatID, "message_ids", res.DeletedMessageIDs)
+	return ctx.JSON(common.NewSuccess(map[string]any{
+		"deleted":             true,
+		"chat_id":             res.ChatID,
+		"deleted_message_ids": res.DeletedMessageIDs,
+	}))
+}
+
+func HandleDeleteArtworkTelegramMessages(ctx fiber.Ctx) error {
+	id, err := parseArtworkIDParam(ctx, "id")
+	if err != nil {
+		return err
+	}
+	chatID, err := parseOptionalTelegramChatFilter(ctx)
+	if err != nil {
+		return err
+	}
+	serv := common.MustGetState[*service.Service](ctx, common.StateKeyService)
+	if serv.ChannelPublisher() == nil {
+		return common.NewErrorWithData(
+			fiber.StatusServiceUnavailable,
+			"telegram bot is not enabled on this node",
+			map[string]any{"code": "telegram_unavailable"},
+		)
+	}
+
+	res, warnings, err := serv.DeleteArtworkTelegramMessages(ctx.Context(), id, chatID)
+	if err != nil {
+		switch {
+		case errors.Is(err, errs.ErrChannelUnavailable):
+			return common.NewErrorWithData(
+				fiber.StatusServiceUnavailable,
+				"telegram bot is not enabled on this node",
+				map[string]any{"code": "telegram_unavailable"},
+			)
+		case errors.Is(err, errs.ErrArtworkNotInChannel):
+			return common.NewError(fiber.StatusConflict, "artwork has no recorded telegram messages")
+		case errors.Is(err, errs.ErrRecordNotFound):
+			return err
+		default:
+			if se, ok := errors.AsType[*service.PublishStageError](err); ok {
+				log.Warn("delete artwork telegram messages failed", "artwork_id", id.Hex(), "stage", se.Stage, "code", se.Code, "reason", se.Message)
+				return common.NewErrorWithData(
+					fiber.StatusBadGateway,
+					se.Message,
+					stageErrorResponseData(se),
+				)
+			}
+			return err
+		}
+	}
+	payload := map[string]any{
+		"deleted":    true,
+		"artwork_id": id.Hex(),
+		"telegram":   res,
+	}
+	if len(warnings) > 0 {
+		payload["warnings"] = warnings
+	}
+	return ctx.JSON(common.NewSuccess(payload))
+}

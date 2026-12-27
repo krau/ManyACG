@@ -114,14 +114,31 @@ func (s *testStorage) Delete(_ context.Context, detail shared.StorageDetail) err
 	return err
 }
 
-type testChannelPub struct {
-	nextID     int
-	publishErr error
-	refreshErr error
-	sendErr    error
+type deletedMsgCall struct {
+	chatID     int64
+	messageIDs []int
 }
 
-func (p *testChannelPub) Available() bool  { return true }
+type testChannelPub struct {
+	available        *bool
+	nextID           int
+	publishErr       error
+	refreshErr       error
+	refreshErrByChat map[int64]error
+	sendErr          error
+	deleteErr        error
+	deleteErrByChat  map[int64]error
+	refreshCalls     int
+	refreshedChats   []int64
+	deletedCalls     []deletedMsgCall
+}
+
+func (p *testChannelPub) Available() bool {
+	if p.available != nil {
+		return *p.available
+	}
+	return true
+}
 func (p *testChannelPub) ChannelID() int64 { return -100999 }
 func (p *testChannelPub) BotID() int64     { return 123 }
 func (p *testChannelPub) ChannelMessageURL(messageID int) string {
@@ -145,13 +162,39 @@ func (p *testChannelPub) PublishArtwork(_ context.Context, aw *entity.CachedArtw
 	}
 	return out, nil
 }
-func (p *testChannelPub) RefreshCaption(context.Context, *entity.Artwork) error { return p.refreshErr }
+func (p *testChannelPub) RefreshCaption(context.Context, *entity.Artwork) error {
+	p.refreshCalls++
+	return p.refreshErr
+}
+func (p *testChannelPub) RefreshCaptionInChat(_ context.Context, chatID int64, _ *entity.Artwork) error {
+	p.refreshCalls++
+	p.refreshedChats = append(p.refreshedChats, chatID)
+	if p.refreshErrByChat != nil {
+		if err := p.refreshErrByChat[chatID]; err != nil {
+			return err
+		}
+	}
+	return p.refreshErr
+}
 func (p *testChannelPub) SendToChat(_ context.Context, chatID int64, _ shared.ArtworkLike) ([]service.TelegramPublishedMedia, error) {
 	if p.sendErr != nil {
 		return nil, p.sendErr
 	}
 	p.nextID++
 	return []service.TelegramPublishedMedia{{MediaType: service.PublishedMediaTypePhoto, Index: 0, ChatID: chatID, MessageID: p.nextID}}, nil
+}
+func (p *testChannelPub) DeleteMessages(_ context.Context, chatID int64, messageIDs []int) error {
+	if p.deleteErrByChat != nil {
+		if err := p.deleteErrByChat[chatID]; err != nil {
+			return err
+		}
+	}
+	if p.deleteErr != nil {
+		return p.deleteErr
+	}
+	cp := append([]int(nil), messageIDs...)
+	p.deletedCalls = append(p.deletedCalls, deletedMsgCall{chatID: chatID, messageIDs: cp})
+	return nil
 }
 
 type testTelegramBot struct {
@@ -744,5 +787,310 @@ func TestAdminAPI_AuthQuotaIsolationAndEndToEndFlow(t *testing.T) {
 		if i == 1 && r.StatusCode != http.StatusTooManyRequests {
 			t.Fatalf("expected invalid X-API-KEY on legacy route to hit IP rate limit (429), got %d", r.StatusCode)
 		}
+	}
+}
+
+func TestAdminAPI_TelegramMessageDeletionAndSyncArtworkDelete(t *testing.T) {
+	suite := newRestTestSuite(t, runtimecfg.RestConfig{
+		Enable:    true,
+		Addr:      "127.0.0.1:8080",
+		AdminAddr: "127.0.0.1:8081",
+	}, true)
+	ctx := context.Background()
+	if _, err := suite.serv.CreateApiKey(ctx, "key_sudo", []shared.Permission{shared.PermissionSudo}, "sudo"); err != nil {
+		t.Fatal(err)
+	}
+
+	adminApp := suite.restApp.AdminApp()
+	doJSON := func(method, path string, payload any) (*http.Response, map[string]any) {
+		var bodyReader io.Reader
+		if payload != nil {
+			raw, _ := json.Marshal(payload)
+			bodyReader = bytes.NewReader(raw)
+		}
+		req := httptest.NewRequest(method, path, bodyReader)
+		req.Header.Set("X-API-KEY", "key_sudo")
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := adminApp.Test(req)
+		if err != nil {
+			t.Fatalf("request %s %s failed: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out
+	}
+
+	pub := &testChannelPub{}
+	suite.serv.SetChannelPublisher(pub)
+
+	// 1. Standalone DELETE /api/v1/admin/telegram/messages (validation, 502 error, success).
+	resp, body := doJSON(http.MethodDelete, "/api/v1/admin/telegram/messages", map[string]any{
+		"chat_id":     -100999,
+		"message_ids": []int{0, -1},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on non-positive message_ids, got %d: %v", resp.StatusCode, body)
+	}
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/telegram/messages", map[string]any{
+		"chat_id":     -100999,
+		"message_ids": []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on >10 message_ids, got %d: %v", resp.StatusCode, body)
+	}
+
+	pub.deleteErr = errors.New(`telego: deleteMessages: api: 400 "Bad Request: message can't be deleted"`)
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/telegram/messages", map[string]any{
+		"chat_id":     -100999,
+		"message_ids": []int{101, 102},
+	})
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on telegram deleteMessages failure, got %d: %v", resp.StatusCode, body)
+	}
+	if errData, ok := body["data"].(map[string]any); !ok || errData["code"] != "telegram_api_failed" || errData["stage"] != "telegram_deleting" {
+		t.Fatalf("expected code=telegram_api_failed & stage=telegram_deleting, got %v", body)
+	}
+	pub.deleteErr = nil
+
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/telegram/messages", map[string]any{
+		"chat_id":     -100999,
+		"message_ids": []int{102, 101, 102},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting telegram messages, got %d: %v", resp.StatusCode, body)
+	}
+	delMsgData := body["data"].(map[string]any)
+	if delMsgData["deleted"] != true || len(delMsgData["deleted_message_ids"].([]any)) != 2 {
+		t.Fatalf("unexpected telegram delete response: %v", delMsgData)
+	}
+
+	// 2. Multi-channel artwork: recorded in both configured (-100999) and historical (-100111) chats.
+	// Recaption and DELETE /telegram/artworks/:id/messages operate on actual recorded chat_ids (not just config ChannelID).
+	url1 := "https://pixiv.test/artworks/9001"
+	suite.fetcher.artworks[url1] = &dto.FetchedArtwork{
+		Title:      "Standalone TG Delete",
+		SourceType: shared.SourceTypePixiv,
+		SourceURL:  url1,
+		Artist:     &dto.FetchedArtist{Name: "DelArtist", UID: "da1"},
+		Pictures: []*dto.FetchedPicture{
+			{Index: 0, Width: 48, Height: 48, Original: suite.imgSrv.URL + "/a.png"},
+			{Index: 1, Width: 48, Height: 48, Original: suite.imgSrv.URL + "/a.png"},
+		},
+	}
+	resp, body = doJSON(http.MethodPost, "/api/v1/admin/artworks/publish", map[string]any{"source_url": url1})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("publish url1 failed: %d %v", resp.StatusCode, body)
+	}
+	aw1ID := body["data"].(map[string]any)["artwork"].(map[string]any)["id"].(string)
+	aw1Ent, err := suite.serv.GetArtworkByURL(ctx, url1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Inject a second historical channel (-100111) into the artwork's pictures.
+	for i, pic := range aw1Ent.Pictures {
+		info := pic.TelegramInfo.Data()
+		info.SetMessage(-100111, 500+i, "hist_mg")
+		if err := suite.serv.UpdatePictureTelegramInfo(ctx, pic.ID, &info); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Explicit chat_id=0 is rejected with 400 (never silently widens to all chats).
+	resp, _ = doJSON(http.MethodPost, "/api/v1/admin/telegram/artworks/"+aw1ID+"/recaption?chat_id=0", nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on explicit chat_id=0 recaption, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(http.MethodDelete, "/api/v1/admin/telegram/artworks/"+aw1ID+"/messages", map[string]any{"chat_id": 0})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on explicit chat_id=0 delete messages, got %d", resp.StatusCode)
+	}
+
+	// Recaption without chat_id refreshes both recorded channels; if historical channel fails, active channel still succeeds with warnings.
+	pub.refreshedChats = nil
+	pub.refreshErrByChat = map[int64]error{-100999: nil, -100111: errors.New(`403 "Forbidden: kicked from old channel"`)}
+	resp, body = doJSON(http.MethodPost, "/api/v1/admin/telegram/artworks/"+aw1ID+"/recaption", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on partial multi-channel recaption, got %d: %v", resp.StatusCode, body)
+	}
+	recapTG := body["data"].(map[string]any)["telegram"].(map[string]any)
+	if len(recapTG["chat_ids"].([]any)) != 1 || len(recapTG["failed_chats"].([]any)) != 1 {
+		t.Fatalf("expected 1 succeeded and 1 failed chat on partial recaption, got %v", body)
+	}
+	pub.refreshErrByChat = nil
+
+	pub.refreshedChats = nil
+	resp, body = doJSON(http.MethodPost, "/api/v1/admin/telegram/artworks/"+aw1ID+"/recaption", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on multi-channel recaption, got %d: %v", resp.StatusCode, body)
+	}
+	recapTG = body["data"].(map[string]any)["telegram"].(map[string]any)
+	if len(recapTG["chat_ids"].([]any)) != 2 || len(pub.refreshedChats) != 2 {
+		t.Fatalf("expected 2 recaptioned chats, got body=%v refreshed=%v", recapTG, pub.refreshedChats)
+	}
+
+	// Partial failure on multi-chat DELETE /telegram/artworks/:id/messages:
+	// -100999 < -100111 so -100999 succeeds first, clears its DB & CachedArtwork refs, and 502 reports deleted_chats + failed_chat_id.
+	pub.deleteErrByChat = map[int64]error{-100111: errors.New(`403 "Forbidden: bot kicked"`)}
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/telegram/artworks/"+aw1ID+"/messages", nil)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on partial multi-chat delete failure, got %d: %v", resp.StatusCode, body)
+	}
+	partData := body["data"].(map[string]any)
+	if int64(partData["failed_chat_id"].(float64)) != -100111 || len(partData["deleted_chats"].([]any)) != 1 {
+		t.Fatalf("expected failed_chat_id=-100111 and 1 deleted_chats entry, got %v", partData)
+	}
+	// Verify CachedArtwork had -100999 message refs and ChannelPublishFingerprint cleared.
+	cached1, err := suite.serv.GetCachedArtworkByURL(ctx, url1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached1.Artwork.Data().ChannelPublishFingerprint != "" || cached1.Artwork.Data().Pictures[0].TelegramInfo.MessageID(-100999) != 0 {
+		t.Fatalf("expected CachedArtwork fingerprint and -100999 refs to be cleared after partial delete, got %+v", cached1.Artwork.Data())
+	}
+	pub.deleteErrByChat = nil
+
+	// Retry deletes the remaining historical channel (-100111).
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/telegram/artworks/"+aw1ID+"/messages", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting remaining historical channel messages, got %d: %v", resp.StatusCode, body)
+	}
+	tgRes := body["data"].(map[string]any)["telegram"].(map[string]any)
+	chats := tgRes["chats"].([]any)
+	if tgRes["deleted"] != true || len(chats) != 1 || int64(chats[0].(map[string]any)["chat_id"].(float64)) != -100111 {
+		t.Fatalf("expected remaining historical chat -100111 deleted, got %v", tgRes)
+	}
+	// Repeating the call now returns 409 because all channel message references were cleared.
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/telegram/artworks/"+aw1ID+"/messages", nil)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on second artwork telegram message delete, got %d: %v", resp.StatusCode, body)
+	}
+
+	// 3. DELETE /api/v1/admin/artworks/:id?delete_telegram_messages=true:
+	// works on non-configured historical channel even when default publishing channel is unavailable (Available() == false);
+	// upstream failure preserves DB row so caller can retry.
+	url2 := "https://pixiv.test/artworks/9002"
+	suite.fetcher.artworks[url2] = &dto.FetchedArtwork{
+		Title:      "Sync Delete Artwork",
+		SourceType: shared.SourceTypePixiv,
+		SourceURL:  url2,
+		Artist:     &dto.FetchedArtist{Name: "DelArtist", UID: "da1"},
+		Pictures: []*dto.FetchedPicture{
+			{Index: 0, Width: 48, Height: 48, Original: suite.imgSrv.URL + "/a.png"},
+			{Index: 1, Width: 48, Height: 48, Original: suite.imgSrv.URL + "/a.png"},
+		},
+	}
+	resp, body = doJSON(http.MethodPost, "/api/v1/admin/artworks/publish", map[string]any{"source_url": url2})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("publish url2 failed: %d %v", resp.StatusCode, body)
+	}
+	aw2ID := body["data"].(map[string]any)["artwork"].(map[string]any)["id"].(string)
+	aw2Ent, err := suite.serv.GetArtworkByURL(ctx, url2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Move artwork's recorded messages entirely to a historical channel (-100777) different from config (-100999).
+	for i, pic := range aw2Ent.Pictures {
+		info := pic.TelegramInfo.Data()
+		info.ClearMessage(-100999)
+		info.SetMessage(-100777, 700+i, "old_mg")
+		if err := suite.serv.UpdatePictureTelegramInfo(ctx, pic.ID, &info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	noDefaultChan := false
+	pub.available = &noDefaultChan
+
+	// Invalid bool query, explicit telegram_chat_id=0, telegram_chat_id without delete_telegram_messages=true, and unknown JSON fields all return 400.
+	resp, _ = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw2ID+"?delete_telegram_messages=notabool", nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid delete_telegram_messages query, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw2ID+"?delete_telegram_messages=true&telegram_chat_id=0", nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on explicit telegram_chat_id=0, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw2ID+"?telegram_chat_id=-100777", nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on telegram_chat_id without delete_telegram_messages=true, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw2ID, map[string]any{"delete_telegram_message": true})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unknown JSON field typo, got %d", resp.StatusCode)
+	}
+
+	// Upstream Telegram failure aborts before DB deletion so retry works.
+	pub.deleteErr = errors.New(`telego: deleteMessages: api: 403 "Forbidden: not enough rights"`)
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw2ID+"?delete_telegram_messages=true", nil)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 when telegram deletion fails, got %d: %v", resp.StatusCode, body)
+	}
+	if errData, ok := body["data"].(map[string]any); !ok || errData["code"] != "telegram_api_failed" || errData["stage"] != "telegram_deleting" {
+		t.Fatalf("unexpected 502 data on artwork delete: %v", body)
+	}
+	pub.deleteErr = nil
+
+	// Retry succeeds on historical channel -100777 even with Available()==false.
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw2ID+"?delete_telegram_messages=true", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on retry delete with telegram messages, got %d: %v", resp.StatusCode, body)
+	}
+	delData := body["data"].(map[string]any)
+	delTG, ok := delData["telegram"].(map[string]any)
+	delChats := delTG["chats"].([]any)
+	if !ok || delTG["deleted"] != true || len(delChats) != 1 || int64(delChats[0].(map[string]any)["chat_id"].(float64)) != -100777 || len(delChats[0].(map[string]any)["deleted_message_ids"].([]any)) != 2 {
+		t.Fatalf("expected telegram.deleted=true on historical chat -100777 with 2 message ids, got %v", delData)
+	}
+	pub.available = nil
+
+	// 4. DELETE /api/v1/admin/artworks/:id/pictures/:picture_id?delete_telegram_messages=true:
+	// deleting first picture deletes its Telegram message and refreshes caption on remaining picture.
+	url3 := "https://pixiv.test/artworks/9003"
+	suite.fetcher.artworks[url3] = &dto.FetchedArtwork{
+		Title:      "Sync Delete Picture",
+		SourceType: shared.SourceTypePixiv,
+		SourceURL:  url3,
+		Artist:     &dto.FetchedArtist{Name: "DelArtist", UID: "da1"},
+		Pictures: []*dto.FetchedPicture{
+			{Index: 0, Width: 48, Height: 48, Original: suite.imgSrv.URL + "/a.png"},
+			{Index: 1, Width: 48, Height: 48, Original: suite.imgSrv.URL + "/a.png"},
+		},
+	}
+	resp, body = doJSON(http.MethodPost, "/api/v1/admin/artworks/publish", map[string]any{"source_url": url3})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("publish url3 failed: %d %v", resp.StatusCode, body)
+	}
+	aw3 := body["data"].(map[string]any)["artwork"].(map[string]any)
+	aw3ID := aw3["id"].(string)
+	pics := aw3["pictures"].([]any)
+	pic0ID := pics[0].(map[string]any)["id"].(string)
+
+	refreshBefore := pub.refreshCalls
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw3ID+"/pictures/"+pic0ID+"?delete_telegram_messages=true", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting picture with telegram message, got %d: %v", resp.StatusCode, body)
+	}
+	picDelData := body["data"].(map[string]any)
+	picTG, ok := picDelData["telegram"].(map[string]any)
+	picChats := picTG["chats"].([]any)
+	if !ok || picTG["deleted"] != true || len(picChats) != 1 || len(picChats[0].(map[string]any)["deleted_message_ids"].([]any)) != 1 {
+		t.Fatalf("expected telegram.deleted=true with 1 message id, got %v", picDelData)
+	}
+	if picDelData["artwork_deleted"] != false {
+		t.Fatalf("expected artwork_deleted=false when remaining picture exists, got %v", picDelData)
+	}
+	if pub.refreshCalls <= refreshBefore {
+		t.Fatalf("expected RefreshCaptionInChat to be triggered after deleting first picture from channel")
+	}
+	// Deleting the last remaining picture marks artwork_deleted=true.
+	pic1ID := pics[1].(map[string]any)["id"].(string)
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw3ID+"/pictures/"+pic1ID+"?delete_telegram_messages=true", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting last picture, got %d: %v", resp.StatusCode, body)
+	}
+	if body["data"].(map[string]any)["artwork_deleted"] != true {
+		t.Fatalf("expected artwork_deleted=true when deleting last picture, got %v", body)
 	}
 }
