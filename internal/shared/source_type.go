@@ -12,6 +12,13 @@ danbooru
 kemono
 yandere
 nhentai
+fanbox
+fantia
+patreon
+skeb
+booth
+gumroad
+manual
 )
 */
 type SourceType string

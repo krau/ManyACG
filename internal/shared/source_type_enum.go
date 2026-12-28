@@ -25,6 +25,20 @@ const (
 	SourceTypeYandere SourceType = "yandere"
 	// SourceTypeNhentai is a SourceType of type nhentai.
 	SourceTypeNhentai SourceType = "nhentai"
+	// SourceTypeFanbox is a SourceType of type fanbox.
+	SourceTypeFanbox SourceType = "fanbox"
+	// SourceTypeFantia is a SourceType of type fantia.
+	SourceTypeFantia SourceType = "fantia"
+	// SourceTypePatreon is a SourceType of type patreon.
+	SourceTypePatreon SourceType = "patreon"
+	// SourceTypeSkeb is a SourceType of type skeb.
+	SourceTypeSkeb SourceType = "skeb"
+	// SourceTypeBooth is a SourceType of type booth.
+	SourceTypeBooth SourceType = "booth"
+	// SourceTypeGumroad is a SourceType of type gumroad.
+	SourceTypeGumroad SourceType = "gumroad"
+	// SourceTypeManual is a SourceType of type manual.
+	SourceTypeManual SourceType = "manual"
 )
 
 var ErrInvalidSourceType = fmt.Errorf("not a valid SourceType, try [%s]", strings.Join(_SourceTypeNames, ", "))
@@ -37,6 +51,13 @@ var _SourceTypeNames = []string{
 	string(SourceTypeKemono),
 	string(SourceTypeYandere),
 	string(SourceTypeNhentai),
+	string(SourceTypeFanbox),
+	string(SourceTypeFantia),
+	string(SourceTypePatreon),
+	string(SourceTypeSkeb),
+	string(SourceTypeBooth),
+	string(SourceTypeGumroad),
+	string(SourceTypeManual),
 }
 
 // SourceTypeNames returns a list of possible string values of SourceType.
@@ -56,6 +77,13 @@ func SourceTypeValues() []SourceType {
 		SourceTypeKemono,
 		SourceTypeYandere,
 		SourceTypeNhentai,
+		SourceTypeFanbox,
+		SourceTypeFantia,
+		SourceTypePatreon,
+		SourceTypeSkeb,
+		SourceTypeBooth,
+		SourceTypeGumroad,
+		SourceTypeManual,
 	}
 }
 
@@ -79,6 +107,13 @@ var _SourceTypeValue = map[string]SourceType{
 	"kemono":   SourceTypeKemono,
 	"yandere":  SourceTypeYandere,
 	"nhentai":  SourceTypeNhentai,
+	"fanbox":   SourceTypeFanbox,
+	"fantia":   SourceTypeFantia,
+	"patreon":  SourceTypePatreon,
+	"skeb":     SourceTypeSkeb,
+	"booth":    SourceTypeBooth,
+	"gumroad":  SourceTypeGumroad,
+	"manual":   SourceTypeManual,
 }
 
 // ParseSourceType attempts to convert a string to a SourceType.

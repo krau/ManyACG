@@ -477,11 +477,16 @@ func (s *Service) PublishArtwork(ctx context.Context, req PublishArtworkRequest)
 		return result, nil
 	}
 
-	// Acquire global publish concurrency slot.
+	// Acquire global publish concurrency slot and shared per-URL guard (prevents concurrent ImportArtwork race).
 	if err := s.acquirePublishSlot(ctx); err != nil {
 		return nil, err
 	}
 	defer s.releasePublishSlot()
+
+	if !s.claimImportURL(sourceURL) {
+		return nil, errs.ErrArtworkPosting
+	}
+	defer s.releaseImportURL(sourceURL)
 
 	// Atomically claim cached artwork for posting (CAS cached -> posting).
 	claimed, err := s.repos.CachedArtwork().TryMarkPosting(ctx, sourceURL)

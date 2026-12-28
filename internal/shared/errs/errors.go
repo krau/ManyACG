@@ -22,4 +22,8 @@ var (
 	ErrSearchEngineNotEnabled  = search.ErrNotEnabled
 	ErrTaggingNotEnabled       = tagging.ErrNotEnabled
 	ErrUnsupportedSource       = errors.New("no supported source found")
+	ErrUploadTooLarge          = errors.New("uploaded file exceeds maximum allowed size")
+	ErrUnsupportedMediaType    = errors.New("unsupported media file type")
+	ErrUploadInUse             = errors.New("staged upload is currently in use by an active import")
+	ErrInvalidImportRequest    = errors.New("invalid artwork import request")
 )

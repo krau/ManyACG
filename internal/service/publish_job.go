@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ const (
 	publishJobKeyPrefix = "publish:job:"
 	publishJobTTL       = 24 * time.Hour
 	publishJobTimeout   = 10 * time.Minute
+	importJobTimeout    = 60 * time.Minute
 )
 
 type PublishJob struct {
@@ -85,6 +87,11 @@ func (m *PublishJobManager) InFlightJob(ctx context.Context, rawURL string) (*Pu
 		return nil, false
 	}
 	sourceURL := m.serv.FindSourceURL(rawURL)
+	if sourceURL == "" {
+		if norm, err := NormalizeImportSourceURL(rawURL); err == nil {
+			sourceURL = norm
+		}
+	}
 	if sourceURL == "" {
 		return nil, false
 	}
@@ -237,9 +244,134 @@ func (m *PublishJobManager) clearInFlight(sourceURL, jobID string) {
 	m.mu.Unlock()
 }
 
-func (m *PublishJobManager) runJob(initial *PublishJob, sourceURL string, req PublishArtworkRequest) {
+// SubmitImport queues an asynchronous manual-import publish job, claiming its upload_ids up front
+// so concurrent requests cannot race on the same staged uploads.
+func (m *PublishJobManager) SubmitImport(ctx context.Context, req ImportArtworkRequest) (*PublishJob, bool, error) {
+	if m == nil || m.store == nil || m.serv == nil {
+		return nil, false, oops.New("publish job manager is not initialized")
+	}
+	if req.DryRun {
+		return nil, false, fmt.Errorf("%w: dry_run cannot be submitted as an async job", errs.ErrInvalidImportRequest)
+	}
+	uploadIDs, err := validateImportUploadIDs(req.UploadIDs)
+	if err != nil {
+		return nil, false, err
+	}
+	sourceURL, err := m.serv.canonicalizeImportSourceURL(req.SourceURL)
+	if err != nil {
+		return nil, false, err
+	}
+	sourceType, err := resolveImportSourceType(req.SourceType, sourceURL)
+	if err != nil {
+		return nil, false, err
+	}
+	if !req.SkipDedup && req.DedupPolicy != "" {
+		if _, err := ParseDedupPolicy(string(req.DedupPolicy)); err != nil {
+			return nil, false, err
+		}
+	}
+	if _, err := m.serv.resolveImportArtist(ctx, sourceType, req.ArtistID, req.Artist); err != nil {
+		return nil, false, err
+	}
+	if !req.SkipTelegram && !m.serv.ChannelPublisherAvailable() {
+		return nil, false, errs.ErrChannelUnavailable
+	}
+
+	now := time.Now().UTC()
+	newJob := &PublishJob{
+		ID:        ouid.New().Hex(),
+		SourceURL: sourceURL,
+		Status:    PublishJobStatusPending,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, false, oops.New("publish job manager is shutting down")
+	}
+	if sourceURL != "" {
+		if existingID, ok := m.inFlight[sourceURL]; ok {
+			m.mu.Unlock()
+			existing, err := m.Get(ctx, existingID)
+			if err != nil {
+				return nil, false, oops.Wrapf(err, "load in-flight publish job %s", existingID)
+			}
+			return existing, true, nil
+		}
+	}
+	m.mu.Unlock()
+
+	// Claim upload_ids BEFORE verifying existence so concurrent deletes/imports cannot race.
+	if err := m.serv.ClaimUploads(uploadIDs, newJob.ID); err != nil {
+		return nil, false, err
+	}
+	stagedUploads := make([]*StagedUpload, len(uploadIDs))
+	for i, id := range uploadIDs {
+		u, err := m.serv.GetStagedUpload(ctx, m.store, id)
+		if err != nil {
+			m.serv.ReleaseUploads(uploadIDs, newJob.ID)
+			return nil, false, err
+		}
+		stagedUploads[i] = u
+	}
+	// Extend KV TTL so queued imports never expire before running.
+	m.serv.RefreshStagedUploadsTTL(ctx, m.store, stagedUploads, importJobTimeout+15*time.Minute)
+
+	req.UploadIDs = uploadIDs
+	req.SourceURL = sourceURL
+	req.SourceType = sourceType
+	req.ClaimToken = newJob.ID
+
+	if err := m.store.Set(ctx, publishJobKey(newJob.ID), *newJob, publishJobTTL); err != nil {
+		m.serv.ReleaseUploads(uploadIDs, newJob.ID)
+		return nil, false, oops.Wrapf(err, "save publish job")
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		m.serv.ReleaseUploads(uploadIDs, newJob.ID)
+		_ = m.store.Delete(context.WithoutCancel(ctx), publishJobKey(newJob.ID))
+		return nil, false, oops.New("publish job manager is shutting down")
+	}
+	if sourceURL != "" {
+		if existingID, ok := m.inFlight[sourceURL]; ok {
+			m.mu.Unlock()
+			m.serv.ReleaseUploads(uploadIDs, newJob.ID)
+			_ = m.store.Delete(context.WithoutCancel(ctx), publishJobKey(newJob.ID))
+			existing, err := m.Get(ctx, existingID)
+			if err != nil {
+				return nil, false, oops.Wrapf(err, "load in-flight publish job %s", existingID)
+			}
+			return existing, true, nil
+		}
+		m.inFlight[sourceURL] = newJob.ID
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	go m.runImportJob(newJob, sourceURL, req)
+	return newJob, false, nil
+}
+
+func (m *PublishJobManager) runImportJob(initial *PublishJob, sourceURL string, req ImportArtworkRequest) {
 	defer m.wg.Done()
-	defer m.clearInFlight(sourceURL, initial.ID)
+	if sourceURL != "" {
+		defer m.clearInFlight(sourceURL, initial.ID)
+	}
+	// Safety net: guarantee pre-claimed uploads are never leaked even on panic.
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("panic in async import job", "job_id", initial.ID, "panic", r)
+			if req.DeleteUploadsOnFailure {
+				m.serv.ConsumeUploadsByID(context.Background(), m.store, req.UploadIDs, req.ClaimToken)
+			} else {
+				m.serv.ReleaseUploads(req.UploadIDs, req.ClaimToken)
+			}
+		}
+	}()
 
 	job := *initial
 	job.Status = PublishJobStatusRunning
@@ -261,11 +393,14 @@ func (m *PublishJobManager) runJob(initial *PublishJob, sourceURL string, req Pu
 		},
 	}
 
-	runCtx, cancel := context.WithTimeout(m.ctx, publishJobTimeout)
+	runCtx, cancel := context.WithTimeout(m.ctx, importJobTimeout)
 	defer cancel()
 
-	res, err := m.serv.PublishArtwork(runCtx, req)
+	res, err := m.serv.ImportArtwork(runCtx, m.store, req)
+	m.finalizeJob(&jobMu, &job, sourceURL, res, err)
+}
 
+func (m *PublishJobManager) finalizeJob(jobMu *sync.Mutex, job *PublishJob, sourceURL string, res *PublishArtworkResult, err error) {
 	finishedAt := time.Now().UTC()
 	jobMu.Lock()
 	job.CompletedAt = &finishedAt
@@ -295,7 +430,7 @@ func (m *PublishJobManager) runJob(initial *PublishJob, sourceURL string, req Pu
 		if job.ErrorCode == "publish_failed" {
 			log.Error("async publish job failed", "job_id", job.ID, "url", sourceURL, "err", err)
 		} else if se, ok := errors.AsType[*PublishStageError](err); ok {
-			log.Warn("async publish job stage failed", "job_id", job.ID, "url", sourceURL, "stage", se.Stage, "code", se.Code, "err", se.Cause)
+			log.Warn("async publish job stage failed", "job_id", job.ID, "url", sourceURL, "stage", se.Stage, "code", se.Code, "reason", se.Message)
 		}
 		if ae, ok := errors.AsType[*AlreadyExistsError](err); ok && ae.Artwork != nil {
 			job.ExistingArtworkID = ae.Artwork.ID.Hex()
@@ -312,9 +447,40 @@ func (m *PublishJobManager) runJob(initial *PublishJob, sourceURL string, req Pu
 		job.Stage = PublishStageCompleted
 		job.StageDetail = ""
 	}
-	cp := job
+	cp := *job
 	jobMu.Unlock()
 	m.saveJob(&cp)
+}
+
+func (m *PublishJobManager) runJob(initial *PublishJob, sourceURL string, req PublishArtworkRequest) {
+	defer m.wg.Done()
+	defer m.clearInFlight(sourceURL, initial.ID)
+
+	job := *initial
+	job.Status = PublishJobStatusRunning
+	m.saveJob(&job)
+
+	var jobMu sync.Mutex
+	origHooks := req.Hooks
+	req.Hooks = &PublishHooks{
+		OnStage: func(stage PublishStage, detail string) {
+			if origHooks != nil && origHooks.OnStage != nil {
+				origHooks.OnStage(stage, detail)
+			}
+			jobMu.Lock()
+			job.Stage = stage
+			job.StageDetail = detail
+			cp := job
+			jobMu.Unlock()
+			m.saveJob(&cp)
+		},
+	}
+
+	runCtx, cancel := context.WithTimeout(m.ctx, publishJobTimeout)
+	defer cancel()
+
+	res, err := m.serv.PublishArtwork(runCtx, req)
+	m.finalizeJob(&jobMu, &job, sourceURL, res, err)
 }
 
 func classifyPublishError(err error) string {
@@ -336,6 +502,12 @@ func classifyPublishError(err error) string {
 		return "invalid_picture_selection"
 	case errors.Is(err, errs.ErrUnsupportedSource):
 		return "unsupported_source"
+	case errors.Is(err, errs.ErrInvalidImportRequest), errors.Is(err, errs.ErrUnsupportedMediaType):
+		return "invalid_import_request"
+	case errors.Is(err, errs.ErrUploadInUse):
+		return "upload_in_use"
+	case errors.Is(err, errs.ErrRecordNotFound):
+		return "not_found"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -360,8 +532,10 @@ func safePublishJobError(err error, code string) string {
 		return err.Error()
 	case "telegram_unavailable":
 		return "telegram channel publisher is not available"
-	case "invalid_picture_selection", "unsupported_source":
+	case "invalid_picture_selection", "unsupported_source", "invalid_import_request", "upload_in_use":
 		return err.Error()
+	case "not_found":
+		return "referenced upload or artist not found"
 	case "canceled":
 		return "publish job was canceled"
 	case "timeout":

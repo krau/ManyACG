@@ -6,24 +6,27 @@ import (
 )
 
 type ArtworkCreation struct {
-	Artist      ArtworkArtistCreation
-	Title       string
-	Description string
-	SourceType  shared.SourceType
-	SourceURL   string
-	Tags        []string
-	Pictures    []ArtworkPictureCreation
-	UgoiraMetas []*ArtworkUgoiraCreation
-	Videos      []ArtworkVideoCreation
+	Artist        ArtworkArtistCreation
+	ArtistID      ouid.OUID
+	ArtistType    shared.SourceType
+	Title         string
+	Description   string
+	SourceType    shared.SourceType
+	SourceURL     string
+	Tags          []string
+	Pictures      []ArtworkPictureCreation
+	UgoiraMetas   []*ArtworkUgoiraCreation
+	Videos        []ArtworkVideoCreation
 	ID            ouid.OUID
 	R18           bool
 	ForceUndelete bool
 }
 
 type ArtworkArtistCreation struct {
-	Name     string
-	UID      string
-	Username string
+	Name                 string
+	UID                  string
+	Username             string
+	PreserveExistingName bool
 }
 
 type ArtworkPictureCreation struct {

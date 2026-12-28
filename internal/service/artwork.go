@@ -39,32 +39,57 @@ func (s *Service) CreateArtwork(ctx context.Context, cmd *command.ArtworkCreatio
 				return err
 			}
 		}
-		// 创建 artist
-		atsEnt, err := repos.Artist().GetArtistByUID(ctx, cmd.Artist.UID, cmd.SourceType)
-		if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
-			return err
-		}
+		// 创建或复用 artist
 		var artistID ouid.OUID
-		if atsEnt != nil {
-			atsEnt.Name = cmd.Artist.Name
-			atsEnt.Username = cmd.Artist.Username
-			err := repos.Artist().UpdateArtist(ctx, atsEnt)
+		if !cmd.ArtistID.IsZero() {
+			atsEnt, err := repos.Artist().GetArtistByID(ctx, cmd.ArtistID)
 			if err != nil {
 				return err
 			}
 			artistID = atsEnt.ID
 		} else {
-			atsEnt = &entity.Artist{
-				Type:     cmd.SourceType,
-				UID:      cmd.Artist.UID,
-				Username: cmd.Artist.Username,
-				Name:     cmd.Artist.Name,
+			artistType := cmd.ArtistType
+			if artistType == "" {
+				artistType = cmd.SourceType
 			}
-			res, err := repos.Artist().CreateArtist(ctx, atsEnt)
-			if err != nil {
+			s.artistUpsertMu.Lock()
+			atsEnt, err := repos.Artist().GetArtistByUID(ctx, cmd.Artist.UID, artistType)
+			if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
+				s.artistUpsertMu.Unlock()
 				return err
 			}
-			artistID = *res
+			if atsEnt != nil {
+				changed := false
+				if !cmd.Artist.PreserveExistingName && cmd.Artist.Name != "" && atsEnt.Name != cmd.Artist.Name {
+					atsEnt.Name = cmd.Artist.Name
+					changed = true
+				}
+				if cmd.Artist.Username != "" && atsEnt.Username != cmd.Artist.Username {
+					atsEnt.Username = cmd.Artist.Username
+					changed = true
+				}
+				if changed {
+					if err := repos.Artist().UpdateArtist(ctx, atsEnt); err != nil {
+						s.artistUpsertMu.Unlock()
+						return err
+					}
+				}
+				artistID = atsEnt.ID
+			} else {
+				atsEnt = &entity.Artist{
+					Type:     artistType,
+					UID:      cmd.Artist.UID,
+					Username: cmd.Artist.Username,
+					Name:     cmd.Artist.Name,
+				}
+				res, err := repos.Artist().CreateArtist(ctx, atsEnt)
+				if err != nil {
+					s.artistUpsertMu.Unlock()
+					return err
+				}
+				artistID = *res
+			}
+			s.artistUpsertMu.Unlock()
 		}
 		// 创建 tags
 		tagEnts := make([]*entity.Tag, 0, len(cmd.Tags))
@@ -153,16 +178,18 @@ func (s *Service) CreateArtwork(ctx context.Context, cmd *command.ArtworkCreatio
 		if err != nil {
 			return err
 		}
-		// update cached artwork status
+		// update cached artwork status when a cached row exists
 		cached, err := repos.CachedArtwork().GetCachedArtworkByURL(ctx, cmd.SourceURL)
 		if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
 			return err
 		}
 		if cached != nil {
 			cached.Status = shared.ArtworkStatusPosted
-			_, err = repos.CachedArtwork().SaveCachedArtwork(ctx, cached)
+			if _, err = repos.CachedArtwork().SaveCachedArtwork(ctx, cached); err != nil {
+				return err
+			}
 		}
-		return err
+		return nil
 	})
 	if err != nil {
 		return nil, err

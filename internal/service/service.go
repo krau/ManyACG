@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/krau/ManyACG/internal/common/httpclient"
 	"github.com/krau/ManyACG/internal/infra/config/runtimecfg"
@@ -37,6 +38,12 @@ type Service struct {
 	channelPublisherMu sync.RWMutex
 	channelPublisher   ChannelPublisher
 	publishSem         chan struct{}
+
+	uploadMu          sync.Mutex
+	claimedUploads    map[string]string
+	importURLInFlight map[string]struct{}
+	lastUploadSweep   time.Time
+	artistUpsertMu    sync.Mutex
 
 	indexRepairMu       sync.Mutex
 	indexRepairProgress ArtworkIndexProgress
@@ -96,13 +103,15 @@ func NewService(
 	opts ...Option,
 ) *Service {
 	s := &Service{
-		repos:      repos,
-		tagger:     tagger,
-		searcher:   searcher,
-		storages:   storageMap,
-		namers:     namers,
-		storCfg:    storCfg,
-		publishSem: make(chan struct{}, defaultMaxConcurrentPublishes),
+		repos:             repos,
+		tagger:            tagger,
+		searcher:          searcher,
+		storages:          storageMap,
+		namers:            namers,
+		storCfg:           storCfg,
+		publishSem:        make(chan struct{}, defaultMaxConcurrentPublishes),
+		claimedUploads:    make(map[string]string),
+		importURLInFlight: make(map[string]struct{}),
 	}
 	for _, opt := range opts {
 		opt(s)

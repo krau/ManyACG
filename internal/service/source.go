@@ -37,6 +37,11 @@ func (s *Service) PrettyFileName(artwork shared.ArtworkLike, picture shared.Pict
 		}
 	}
 	ext, _ := strutil.GetFileExtFromURL(picture.GetOriginal())
+	if ext == "" && strings.HasPrefix(picture.GetOriginal(), "upload://") {
+		if idx := strings.LastIndex(picture.GetOriginal(), "."); idx > strings.LastIndex(picture.GetOriginal(), "/") {
+			ext = picture.GetOriginal()[idx:]
+		}
+	}
 	return strings.ToLower(strutil.MD5Hash(picture.GetOriginal())) + ext
 }
 
