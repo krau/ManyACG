@@ -38,13 +38,32 @@ func (l *Local) Init(ctx context.Context) error {
 
 func (l *Local) Save(ctx context.Context, r io.Reader, storagePath string) (*shared.StorageDetail, error) {
 	storagePath = filepath.Join(l.basePath, storagePath)
-	fileBytes, err := io.ReadAll(r)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read file: %w", err)
+	dir := filepath.Dir(storagePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("failed to create storage directory: %w", err)
 	}
-	if err := osutil.MkFile(storagePath, fileBytes); err != nil {
+	tmp, err := os.CreateTemp(dir, ".save-*.tmp")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		_ = tmp.Close()
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := io.Copy(tmp, r); err != nil {
 		return nil, fmt.Errorf("failed to write file: %w", err)
 	}
+	if err := tmp.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, storagePath); err != nil {
+		return nil, fmt.Errorf("failed to commit file: %w", err)
+	}
+	committed = true
 	return &shared.StorageDetail{
 		Type: shared.StorageTypeLocal,
 		Path: storagePath,

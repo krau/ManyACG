@@ -341,7 +341,7 @@ func (s *Service) DeleteArtworkPictureWithFiles(ctx context.Context, artworkID, 
 	if err != nil {
 		return nil, err
 	}
-	deletesWholeArtwork := len(aw.Pictures) == 1
+	deletesWholeArtwork := len(aw.Pictures) == 1 && len(aw.Videos) == 0 && len(aw.UgoiraMetas) == 0
 	isFirstPicture := len(aw.Pictures) > 0 && aw.Pictures[0].ID == pic.ID
 
 	res := &ArtworkDeleteResult{ArtworkDeleted: deletesWholeArtwork}

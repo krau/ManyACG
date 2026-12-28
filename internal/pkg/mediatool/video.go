@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"time"
 
@@ -31,8 +32,15 @@ func GetMP4Meta(rs io.ReadSeeker) (*VideoMetadata, error) {
 	for _, track := range tracks {
 		if track.Cid == mp4.MP4_CODEC_H264 {
 			info := d.GetMp4Info()
+			var durationMs uint
+			if info.Timescale > 0 {
+				dur := float64(info.Duration) / float64(info.Timescale) * 1000
+				if !math.IsNaN(dur) && !math.IsInf(dur, 0) && dur > 0 {
+					durationMs = uint(dur)
+				}
+			}
 			return &VideoMetadata{
-				Duration: uint(float64(info.Duration) / float64(info.Timescale) * 1000),
+				Duration: durationMs,
 				Width:    uint(track.Width),
 				Height:   uint(track.Height),
 			}, nil
@@ -52,14 +60,62 @@ type ffmpegVideoMetadata struct {
 	} `json:"streams"`
 }
 
-// GetVideoMetadata uses ffprobe to get video metadata
+func parseFFprobeVideoMetadata(result string) (*VideoMetadata, error) {
+	var data ffmpegVideoMetadata
+	if err := json.Unmarshal([]byte(result), &data); err != nil {
+		return nil, err
+	}
+
+	var durationMs uint
+	if data.Format.Duration != "" {
+		if durationFloat, err := strconv.ParseFloat(data.Format.Duration, 64); err == nil && !math.IsNaN(durationFloat) && !math.IsInf(durationFloat, 0) && durationFloat > 0 {
+			durationMs = uint(durationFloat * 1000)
+		}
+	}
+
+	meta := &VideoMetadata{
+		Duration: durationMs,
+	}
+
+	if len(data.Streams) > 0 {
+		if data.Streams[0].Width > 0 {
+			meta.Width = uint(data.Streams[0].Width)
+		}
+		if data.Streams[0].Height > 0 {
+			meta.Height = uint(data.Streams[0].Height)
+		}
+	}
+
+	return meta, nil
+}
+
+// GetVideoMetadataFromFile uses ffprobe directly on a local file path without spawning a pipe goroutine.
+func GetVideoMetadataFromFile(filePath string) (*VideoMetadata, error) {
+	result, err := ffmpeg.ProbeWithTimeout(
+		filePath,
+		time.Second*10,
+		ffmpeg.KwArgs{
+			"select_streams": "v:0",
+			"show_entries":   "stream=width,height:format=duration",
+			"of":             "json",
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	return parseFFprobeVideoMetadata(result)
+}
+
+// GetVideoMetadata uses ffprobe to get video metadata from a ReadSeeker safely without leaking goroutines.
 func GetVideoMetadata(rs io.ReadSeeker) (*VideoMetadata, error) {
 	pipeReader, pipeWriter := io.Pipe()
+	done := make(chan struct{})
 
 	go func() {
+		defer close(done)
 		defer pipeWriter.Close()
-		rs.Seek(0, io.SeekStart)
-		io.Copy(pipeWriter, rs)
+		_, _ = rs.Seek(0, io.SeekStart)
+		_, _ = io.Copy(pipeWriter, rs)
 	}()
 
 	result, err := ffmpeg.ProbeReaderWithTimeout(
@@ -71,33 +127,13 @@ func GetVideoMetadata(rs io.ReadSeeker) (*VideoMetadata, error) {
 			"of":             "json",
 		},
 	)
+	_ = pipeReader.Close()
+	<-done
 	if err != nil {
 		return nil, err
 	}
 
-	var data ffmpegVideoMetadata
-
-	if err := json.Unmarshal([]byte(result), &data); err != nil {
-		return nil, err
-	}
-
-	var durationMs uint
-	if data.Format.Duration != "" {
-		if durationFloat, err := strconv.ParseFloat(data.Format.Duration, 64); err == nil {
-			durationMs = uint(durationFloat * 1000)
-		}
-	}
-
-	meta := &VideoMetadata{
-		Duration: durationMs,
-	}
-
-	if len(data.Streams) > 0 {
-		meta.Width = uint(data.Streams[0].Width)
-		meta.Height = uint(data.Streams[0].Height)
-	}
-
-	return meta, nil
+	return parseFFprobeVideoMetadata(result)
 }
 
 func ExtractVideoThumbFrame(r io.Reader) ([]byte, error) {

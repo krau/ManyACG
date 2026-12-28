@@ -85,7 +85,7 @@ func EscapeHTML(s string) string {
 }
 
 const defaultArtworkTemplate = `
-<a href='{{.SourceURL}}'><b>{{.Title}}</b></a> / <b>{{.ArtistName}}</b>
+{{- if .HasHTTPURL }}<a href='{{.SourceURL}}'><b>{{.Title}}</b></a>{{- else }}<b>{{.Title}}</b>{{- end }} / <b>{{.ArtistName}}</b>
 {{- if .Description }}
 <blockquote expandable=true>{{.Description}}</blockquote>
 {{- end }}
@@ -94,9 +94,15 @@ const defaultArtworkTemplate = `
 {{- end }}
 `
 
+func isHTTPURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
 type ArtworkCaptionData struct {
 	ID          string
 	SourceURL   string
+	HasHTTPURL  bool
 	Title       string
 	ArtistName  string
 	Description template.HTML
@@ -139,6 +145,7 @@ func ArtworkHTMLCaption(artwork shared.ArtworkLike) string {
 	isCache := ok1 || ok2
 	data := ArtworkCaptionData{
 		SourceURL:  sourceUrl,
+		HasHTTPURL: isHTTPURL(sourceUrl),
 		Title:      title,
 		ArtistName: artistName,
 		IsCache:    isCache,
@@ -161,7 +168,6 @@ func ArtworkHTMLCaption(artwork shared.ArtworkLike) string {
 }
 
 func artworkHTMLCaptionFallback(artwork shared.ArtworkLike) string {
-	tmpl := "<a href='%s'><b>%s</b></a> / <b>%s</b>"
 	sourceUrl := artwork.GetSourceURL()
 	title := EscapeHTML(artwork.GetTitle())
 	artistName := EscapeHTML(artwork.GetArtist().GetName())
@@ -177,7 +183,16 @@ func artworkHTMLCaptionFallback(artwork shared.ArtworkLike) string {
 		tags += "#" + strings.TrimSpace(EscapeHTML(tag)) + " "
 	}
 
-	args := []any{sourceUrl, title, artistName}
+	var tmpl string
+	var args []any
+	if isHTTPURL(sourceUrl) {
+		safeURL := strings.ReplaceAll(sourceUrl, "'", "%27")
+		tmpl = "<a href='%s'><b>%s</b></a> / <b>%s</b>"
+		args = []any{safeURL, title, artistName}
+	} else {
+		tmpl = "<b>%s</b> / <b>%s</b>"
+		args = []any{title, artistName}
+	}
 
 	if description != "" {
 		tmpl += "\n<blockquote expandable=true>%s</blockquote>"
@@ -207,17 +222,19 @@ func GetPostedArtworkInlineKeyboardButton(artwork *entity.Artwork, meta *metauti
 	var detailsURL string
 	if meta.SiteURL() != "" {
 		detailsURL = fmt.Sprintf("%s/artwork/%s", meta.SiteURL(), artwork.ID.Hex())
-	} else {
+	} else if isHTTPURL(artwork.SourceURL) {
 		detailsURL = artwork.SourceURL
 	}
 	hasValidTelegramInfo := meta.ChannelChatID().ID != 0 || meta.ChannelChatID().Username != ""
-	if hasValidTelegramInfo && artwork.FirstMedia().GetTelegramInfo().MessageID(meta.ChannelChatID().ID) != 0 {
-		detailsURL = meta.ChannelMessageURL(artwork.FirstMedia().GetTelegramInfo().MessageID(meta.ChannelChatID().ID))
+	if first := artwork.FirstMedia(); hasValidTelegramInfo && first != nil && first.GetTelegramInfo().MessageID(meta.ChannelChatID().ID) != 0 {
+		detailsURL = meta.ChannelMessageURL(first.GetTelegramInfo().MessageID(meta.ChannelChatID().ID))
 	}
-	return []telego.InlineKeyboardButton{
-		telegoutil.InlineKeyboardButton("详情").WithURL(detailsURL),
-		telegoutil.InlineKeyboardButton("原图").WithURL(meta.BotDeepLink("files", artwork.ID.Hex())),
+	var buttons []telego.InlineKeyboardButton
+	if isHTTPURL(detailsURL) {
+		buttons = append(buttons, telegoutil.InlineKeyboardButton("详情").WithURL(detailsURL))
 	}
+	buttons = append(buttons, telegoutil.InlineKeyboardButton("原图").WithURL(meta.BotDeepLink("files", artwork.ID.Hex())))
+	return buttons
 }
 
 func messageImageFileID(message *telego.Message) string {

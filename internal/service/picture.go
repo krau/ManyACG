@@ -46,7 +46,7 @@ func (s *Service) DeletePictureByID(ctx context.Context, id ouid.OUID) error {
 		return err
 	}
 	err = s.repos.Transaction(ctx, func(repos repo.Repositories) error {
-		if len(artwork.Pictures) == 1 {
+		if len(artwork.Pictures) == 1 && len(artwork.Videos) == 0 && len(artwork.UgoiraMetas) == 0 {
 			if err := repos.Artwork().DeleteArtworkByID(ctx, artwork.ID); err != nil {
 				return err
 			}
@@ -58,11 +58,13 @@ func (s *Service) DeletePictureByID(ctx context.Context, id ouid.OUID) error {
 		newPictures := slice.Filter(artwork.Pictures, func(index int, item *entity.Picture) bool {
 			return item.ID != toDelete.ID
 		})
-		if err := repos.Artwork().UpdateArtworkPictures(ctx, artwork.ID, newPictures); err != nil {
-			return oops.Wrapf(err, "failed to update artwork pictures")
-		}
-		if err := repos.Artwork().ReorderArtworkPicturesByID(ctx, artwork.ID); err != nil {
-			return oops.Wrapf(err, "failed to reorder artwork pictures")
+		if len(newPictures) > 0 {
+			if err := repos.Artwork().UpdateArtworkPictures(ctx, artwork.ID, newPictures); err != nil {
+				return oops.Wrapf(err, "failed to update artwork pictures")
+			}
+			if err := repos.Artwork().ReorderArtworkPicturesByID(ctx, artwork.ID); err != nil {
+				return oops.Wrapf(err, "failed to reorder artwork pictures")
+			}
 		}
 		cached, err := repos.CachedArtwork().GetCachedArtworkByURL(ctx, artwork.SourceURL)
 		if err == nil {

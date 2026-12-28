@@ -314,25 +314,15 @@ func ArtworkInputMedias(
 						if err != nil {
 							return oops.Wrapf(err, "failed to get file from storage")
 						}
-						defer file.Close()
-						videoFile, err := osutil.OpenTemp(file.Name())
-						if err != nil {
-							return oops.Wrapf(err, "failed to open video file")
-						}
-						video = telegoutil.MediaVideo(telegoutil.File(videoFile))
-						closers = append(closers, func() error { return videoFile.Close() })
+						video = telegoutil.MediaVideo(telegoutil.File(file))
+						closers = append(closers, file.Close)
 					} else {
 						file, err := serv.DownloadOriginFile(ctx, v.GetURL())
 						if err != nil {
 							return oops.Wrapf(err, "failed to download file: %s", v.GetURL())
 						}
-						defer file.Close()
-						videoFile, err := osutil.OpenTemp(file.Name())
-						if err != nil {
-							return oops.Wrapf(err, "failed to open video file")
-						}
-						video = telegoutil.MediaVideo(telegoutil.File(videoFile))
-						closers = append(closers, func() error { return videoFile.Close() })
+						video = telegoutil.MediaVideo(telegoutil.File(file))
+						closers = append(closers, file.Close)
 					}
 				}
 				if video == nil {
