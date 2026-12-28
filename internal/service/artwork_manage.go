@@ -236,7 +236,8 @@ func (s *Service) PatchArtwork(ctx context.Context, id ouid.OUID, req ArtworkPat
 }
 
 // DeleteArtworkWithFiles deletes an artwork record (and optionally records DeletedRecord),
-// optionally deletes its Telegram messages across all recorded chats (or a specific telegramChatID) first,
+// optionally attempts best-effort deletion of its Telegram messages across all recorded chats
+// (or a specific telegramChatID) first without blocking core deletion on Telegram failures,
 // atomically resets cached artwork state, and cleans up stored files.
 func (s *Service) DeleteArtworkWithFiles(ctx context.Context, id ouid.OUID, recordDeleted bool, deleteTelegramMessages bool, telegramChatID int64) (*ArtworkDeleteResult, error) {
 	aw, err := s.GetArtworkByID(ctx, id)
@@ -246,43 +247,44 @@ func (s *Service) DeleteArtworkWithFiles(ctx context.Context, id ouid.OUID, reco
 
 	res := &ArtworkDeleteResult{ArtworkDeleted: true}
 	if deleteTelegramMessages {
+		targets := collectArtworkTelegramMessages(aw, telegramChatID)
 		pub := s.ChannelPublisher()
 		if pub == nil {
-			return nil, errs.ErrChannelUnavailable
-		}
-		targets := collectArtworkTelegramMessages(aw, telegramChatID)
-		if len(targets) > 0 {
+			res.Warnings = append(res.Warnings, "telegram bot is not enabled on this node")
+			var failedChats []TelegramChatError
+			for _, target := range targets {
+				failedChats = append(failedChats, TelegramChatError{
+					ChatID:     target.ChatID,
+					MessageIDs: target.DeletedMessageIDs,
+					Error:      "telegram bot is not enabled on this node",
+				})
+			}
+			res.Telegram = &TelegramDeleteResult{
+				Deleted:     false,
+				FailedChats: failedChats,
+			}
+		} else if len(targets) > 0 {
 			deletedChats := make([]TelegramChatDeleteResult, 0, len(targets))
-			var cleanupWarnings []string
+			var failedChats []TelegramChatError
 			for _, target := range targets {
 				if err := pub.DeleteMessages(ctx, target.ChatID, target.DeletedMessageIDs); err != nil {
-					if errors.Is(err, errs.ErrChannelUnavailable) {
-						return nil, err
-					}
-					details := map[string]any{"failed_chat_id": target.ChatID}
-					if len(deletedChats) > 0 {
-						details["deleted_chats"] = deletedChats
-					}
-					if len(cleanupWarnings) > 0 {
-						details["warnings"] = cleanupWarnings
-					}
-					return nil, &PublishStageError{
-						Stage:   PublishStageTelegramDeleting,
-						Code:    "telegram_api_failed",
-						Message: SanitizeUpstreamError(fmt.Sprintf("delete telegram messages in chat %d failed", target.ChatID), err),
-						Cause:   err,
-						Details: details,
-					}
+					sanitized := SanitizeUpstreamError(fmt.Sprintf("delete telegram messages in chat %d failed", target.ChatID), err)
+					log.Warn("best-effort telegram message deletion failed during artwork delete", "artwork_id", id.Hex(), "chat_id", target.ChatID, "reason", sanitized)
+					failedChats = append(failedChats, TelegramChatError{
+						ChatID:     target.ChatID,
+						MessageIDs: target.DeletedMessageIDs,
+						Error:      sanitized,
+					})
+					res.Warnings = append(res.Warnings, sanitized)
+					continue
 				}
 				deletedChats = append(deletedChats, target)
-				// Persist cleared refs immediately on a detached context so a failure on a later chat
-				// or client disconnect never leaves dangling message IDs for already-deleted chats.
-				cleanupWarnings = append(cleanupWarnings, s.clearArtworkTelegramMessageRefsDetached(ctx, id, aw.SourceURL, target.ChatID)...)
+				res.Warnings = append(res.Warnings, s.clearArtworkTelegramMessageRefsDetached(ctx, id, aw.SourceURL, target.ChatID)...)
 			}
-			res.Warnings = append(res.Warnings, cleanupWarnings...)
 			res.Telegram = &TelegramDeleteResult{
-				Deleted: true,
-				Chats:   deletedChats,
+				Deleted:     len(deletedChats) > 0,
+				Chats:       deletedChats,
+				FailedChats: failedChats,
 			}
 		} else {
 			res.Telegram = &TelegramDeleteResult{
@@ -323,7 +325,8 @@ func (s *Service) DeleteArtworkWithFiles(ctx context.Context, id ouid.OUID, reco
 }
 
 // DeleteArtworkPictureWithFiles deletes a single picture belonging to artworkID,
-// optionally deletes its Telegram message(s) across recorded chats (or a specific telegramChatID) first,
+// optionally attempts best-effort deletion of its Telegram message(s) across recorded chats
+// (or a specific telegramChatID) first without blocking core deletion on Telegram failures,
 // and removes its storage files.
 // When deleting the last picture deletes the whole artwork, all associated media storage files are cleaned up.
 func (s *Service) DeleteArtworkPictureWithFiles(ctx context.Context, artworkID, pictureID ouid.OUID, deleteTelegramMessages bool, telegramChatID int64) (*ArtworkDeleteResult, error) {
@@ -344,51 +347,54 @@ func (s *Service) DeleteArtworkPictureWithFiles(ctx context.Context, artworkID, 
 	res := &ArtworkDeleteResult{ArtworkDeleted: deletesWholeArtwork}
 	var deletedChatIDs []int64
 	if deleteTelegramMessages {
-		pub := s.ChannelPublisher()
-		if pub == nil {
-			return nil, errs.ErrChannelUnavailable
-		}
 		var targets []TelegramChatDeleteResult
 		if deletesWholeArtwork {
 			targets = collectArtworkTelegramMessages(aw, telegramChatID)
 		} else {
 			targets = collectTelegramMessagesByChat([]shared.TelegramInfo{pic.TelegramInfo.Data()}, telegramChatID)
 		}
-		if len(targets) > 0 {
+		pub := s.ChannelPublisher()
+		if pub == nil {
+			res.Warnings = append(res.Warnings, "telegram bot is not enabled on this node")
+			var failedChats []TelegramChatError
+			for _, target := range targets {
+				failedChats = append(failedChats, TelegramChatError{
+					ChatID:     target.ChatID,
+					MessageIDs: target.DeletedMessageIDs,
+					Error:      "telegram bot is not enabled on this node",
+				})
+			}
+			res.Telegram = &TelegramDeleteResult{
+				Deleted:     false,
+				FailedChats: failedChats,
+			}
+		} else if len(targets) > 0 {
 			deletedChats := make([]TelegramChatDeleteResult, 0, len(targets))
-			var cleanupWarnings []string
+			var failedChats []TelegramChatError
 			for _, target := range targets {
 				if err := pub.DeleteMessages(ctx, target.ChatID, target.DeletedMessageIDs); err != nil {
-					if errors.Is(err, errs.ErrChannelUnavailable) {
-						return nil, err
-					}
-					details := map[string]any{"failed_chat_id": target.ChatID}
-					if len(deletedChats) > 0 {
-						details["deleted_chats"] = deletedChats
-					}
-					if len(cleanupWarnings) > 0 {
-						details["warnings"] = cleanupWarnings
-					}
-					return nil, &PublishStageError{
-						Stage:   PublishStageTelegramDeleting,
-						Code:    "telegram_api_failed",
-						Message: SanitizeUpstreamError(fmt.Sprintf("delete telegram messages in chat %d failed", target.ChatID), err),
-						Cause:   err,
-						Details: details,
-					}
+					sanitized := SanitizeUpstreamError(fmt.Sprintf("delete telegram messages in chat %d failed", target.ChatID), err)
+					log.Warn("best-effort telegram message deletion failed during picture delete", "artwork_id", artworkID.Hex(), "picture_id", pictureID.Hex(), "chat_id", target.ChatID, "reason", sanitized)
+					failedChats = append(failedChats, TelegramChatError{
+						ChatID:     target.ChatID,
+						MessageIDs: target.DeletedMessageIDs,
+						Error:      sanitized,
+					})
+					res.Warnings = append(res.Warnings, sanitized)
+					continue
 				}
 				deletedChats = append(deletedChats, target)
 				deletedChatIDs = append(deletedChatIDs, target.ChatID)
 				if deletesWholeArtwork {
-					cleanupWarnings = append(cleanupWarnings, s.clearArtworkTelegramMessageRefsDetached(ctx, artworkID, aw.SourceURL, target.ChatID)...)
+					res.Warnings = append(res.Warnings, s.clearArtworkTelegramMessageRefsDetached(ctx, artworkID, aw.SourceURL, target.ChatID)...)
 				} else {
-					cleanupWarnings = append(cleanupWarnings, s.clearPictureTelegramMessageRefDetached(ctx, pictureID, aw.SourceURL, pic.Original, target.ChatID)...)
+					res.Warnings = append(res.Warnings, s.clearPictureTelegramMessageRefDetached(ctx, pictureID, aw.SourceURL, pic.Original, target.ChatID)...)
 				}
 			}
-			res.Warnings = append(res.Warnings, cleanupWarnings...)
 			res.Telegram = &TelegramDeleteResult{
-				Deleted: true,
-				Chats:   deletedChats,
+				Deleted:     len(deletedChats) > 0,
+				Chats:       deletedChats,
+				FailedChats: failedChats,
 			}
 		} else {
 			res.Telegram = &TelegramDeleteResult{
@@ -614,6 +620,7 @@ func clearCachedArtworkChatMessagesTx(ctx context.Context, repos repo.Repositori
 
 // DeleteArtworkTelegramMessages deletes all Telegram messages recorded for an artwork
 // across all recorded chats (or only filterChatID when non-zero) and clears those message references.
+// When multiple chats are recorded, a failure on one chat (e.g. >48h limit) does not block deleting remaining chats.
 func (s *Service) DeleteArtworkTelegramMessages(ctx context.Context, id ouid.OUID, filterChatID int64) (*TelegramDeleteResult, []string, error) {
 	pub := s.ChannelPublisher()
 	if pub == nil {
@@ -629,33 +636,50 @@ func (s *Service) DeleteArtworkTelegramMessages(ctx context.Context, id ouid.OUI
 	}
 
 	deletedChats := make([]TelegramChatDeleteResult, 0, len(targets))
+	var failedChats []TelegramChatError
+	var firstCause error
 	var warnings []string
 	for _, target := range targets {
 		if err := pub.DeleteMessages(ctx, target.ChatID, target.DeletedMessageIDs); err != nil {
 			if errors.Is(err, errs.ErrChannelUnavailable) {
 				return nil, warnings, err
 			}
-			details := map[string]any{"failed_chat_id": target.ChatID}
-			if len(deletedChats) > 0 {
-				details["deleted_chats"] = deletedChats
+			sanitized := SanitizeUpstreamError(fmt.Sprintf("delete telegram messages in chat %d failed", target.ChatID), err)
+			failedChats = append(failedChats, TelegramChatError{
+				ChatID:     target.ChatID,
+				MessageIDs: target.DeletedMessageIDs,
+				Error:      sanitized,
+			})
+			warnings = append(warnings, sanitized)
+			if firstCause == nil {
+				firstCause = err
 			}
-			if len(warnings) > 0 {
-				details["warnings"] = warnings
-			}
-			return nil, warnings, &PublishStageError{
-				Stage:   PublishStageTelegramDeleting,
-				Code:    "telegram_api_failed",
-				Message: SanitizeUpstreamError(fmt.Sprintf("delete telegram messages in chat %d failed", target.ChatID), err),
-				Cause:   err,
-				Details: details,
-			}
+			continue
 		}
 		deletedChats = append(deletedChats, target)
 		warnings = append(warnings, s.clearArtworkTelegramMessageRefsDetached(ctx, id, aw.SourceURL, target.ChatID)...)
 	}
+	if len(deletedChats) == 0 {
+		msg := "delete telegram messages failed"
+		if len(failedChats) > 0 {
+			msg = failedChats[0].Error
+		}
+		details := map[string]any{}
+		if len(failedChats) > 0 {
+			details["failed_chats"] = failedChats
+		}
+		return nil, nil, &PublishStageError{
+			Stage:   PublishStageTelegramDeleting,
+			Code:    "telegram_api_failed",
+			Message: msg,
+			Cause:   firstCause,
+			Details: details,
+		}
+	}
 	return &TelegramDeleteResult{
-		Deleted: true,
-		Chats:   deletedChats,
+		Deleted:     true,
+		Chats:       deletedChats,
+		FailedChats: failedChats,
 	}, warnings, nil
 }
 

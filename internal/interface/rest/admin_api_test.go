@@ -932,15 +932,19 @@ func TestAdminAPI_TelegramMessageDeletionAndSyncArtworkDelete(t *testing.T) {
 	}
 
 	// Partial failure on multi-chat DELETE /telegram/artworks/:id/messages:
-	// -100999 < -100111 so -100999 succeeds first, clears its DB & CachedArtwork refs, and 502 reports deleted_chats + failed_chat_id.
-	pub.deleteErrByChat = map[int64]error{-100111: errors.New(`403 "Forbidden: bot kicked"`)}
+	// -100999 succeeds and clears its DB & CachedArtwork refs while -100111 fails (>48h/kicked);
+	// returns 200 with both telegram.chats and telegram.failed_chats + warnings.
+	pub.deleteErrByChat = map[int64]error{-100111: errors.New(`400 "Bad Request: message can't be deleted for everyone"`)}
 	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/telegram/artworks/"+aw1ID+"/messages", nil)
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("expected 502 on partial multi-chat delete failure, got %d: %v", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on partial multi-chat telegram message delete, got %d: %v", resp.StatusCode, body)
 	}
-	partData := body["data"].(map[string]any)
-	if int64(partData["failed_chat_id"].(float64)) != -100111 || len(partData["deleted_chats"].([]any)) != 1 {
-		t.Fatalf("expected failed_chat_id=-100111 and 1 deleted_chats entry, got %v", partData)
+	partTG := body["data"].(map[string]any)["telegram"].(map[string]any)
+	if partTG["deleted"] != true || len(partTG["chats"].([]any)) != 1 || len(partTG["failed_chats"].([]any)) != 1 {
+		t.Fatalf("expected 1 deleted chat and 1 failed_chat on partial delete, got %v", body)
+	}
+	if len(body["data"].(map[string]any)["warnings"].([]any)) == 0 {
+		t.Fatalf("expected warnings on partial delete, got %v", body)
 	}
 	// Verify CachedArtwork had -100999 message refs and ChannelPublishFingerprint cleared.
 	cached1, err := suite.serv.GetCachedArtworkByURL(ctx, url1)
@@ -949,6 +953,14 @@ func TestAdminAPI_TelegramMessageDeletionAndSyncArtworkDelete(t *testing.T) {
 	}
 	if cached1.Artwork.Data().ChannelPublishFingerprint != "" || cached1.Artwork.Data().Pictures[0].TelegramInfo.MessageID(-100999) != 0 {
 		t.Fatalf("expected CachedArtwork fingerprint and -100999 refs to be cleared after partial delete, got %+v", cached1.Artwork.Data())
+	}
+	// When all remaining target chats fail on the dedicated telegram delete endpoint, it still returns 502.
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/telegram/artworks/"+aw1ID+"/messages", nil)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 when all target chats fail on dedicated telegram delete endpoint, got %d: %v", resp.StatusCode, body)
+	}
+	if errData, ok := body["data"].(map[string]any); !ok || errData["code"] != "telegram_api_failed" || errData["stage"] != "telegram_deleting" || len(errData["failed_chats"].([]any)) != 1 {
+		t.Fatalf("expected failed_chats in 502 data, got %v", body)
 	}
 	pub.deleteErrByChat = nil
 
@@ -1021,24 +1033,54 @@ func TestAdminAPI_TelegramMessageDeletionAndSyncArtworkDelete(t *testing.T) {
 		t.Fatalf("expected 400 on unknown JSON field typo, got %d", resp.StatusCode)
 	}
 
-	// Upstream Telegram failure aborts before DB deletion so retry works.
-	pub.deleteErr = errors.New(`telego: deleteMessages: api: 403 "Forbidden: not enough rights"`)
-	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw2ID+"?delete_telegram_messages=true", nil)
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("expected 502 when telegram deletion fails, got %d: %v", resp.StatusCode, body)
-	}
-	if errData, ok := body["data"].(map[string]any); !ok || errData["code"] != "telegram_api_failed" || errData["stage"] != "telegram_deleting" {
-		t.Fatalf("unexpected 502 data on artwork delete: %v", body)
-	}
-	pub.deleteErr = nil
-
-	// Retry succeeds on historical channel -100777 even with Available()==false.
+	// Upstream Telegram failure (e.g. >48h limit) is best-effort and MUST NOT block core artwork deletion:
+	// returns 200 with artwork deleted in DB, warnings populated, and telegram.failed_chats retaining message_ids.
+	pub.deleteErr = errors.New(`telego: deleteMessages: api: 400 "Bad Request: message can't be deleted for everyone"`)
 	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw2ID+"?delete_telegram_messages=true", nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on retry delete with telegram messages, got %d: %v", resp.StatusCode, body)
+		t.Fatalf("expected 200 best-effort artwork delete even when telegram deletion fails, got %d: %v", resp.StatusCode, body)
 	}
 	delData := body["data"].(map[string]any)
 	delTG, ok := delData["telegram"].(map[string]any)
+	if !ok || delTG["deleted"] != false {
+		t.Fatalf("expected telegram.deleted=false when telegram deletion failed, got %v", delData)
+	}
+	failedChats := delTG["failed_chats"].([]any)
+	if len(failedChats) != 1 || int64(failedChats[0].(map[string]any)["chat_id"].(float64)) != -100777 || len(failedChats[0].(map[string]any)["message_ids"].([]any)) != 2 {
+		t.Fatalf("expected failed_chats to preserve chat_id -100777 and 2 message_ids, got %v", delTG)
+	}
+	if len(delData["warnings"].([]any)) == 0 {
+		t.Fatalf("expected warnings when telegram deletion failed, got %v", delData)
+	}
+	// Confirm the artwork itself was deleted from the DB.
+	if _, err := suite.serv.GetArtworkByURL(ctx, url2); !errors.Is(err, errs.ErrRecordNotFound) {
+		t.Fatalf("expected artwork to be deleted from DB despite telegram failure, got err=%v", err)
+	}
+	pub.deleteErr = nil
+
+	// Also verify successful historical-channel deletion with Available()==false via force_undelete republish.
+	resp, body = doJSON(http.MethodPost, "/api/v1/admin/artworks/publish", map[string]any{"source_url": url2, "force_undelete": true, "skip_telegram": true})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("republish url2 failed: %d %v", resp.StatusCode, body)
+	}
+	aw2ID = body["data"].(map[string]any)["artwork"].(map[string]any)["id"].(string)
+	aw2Ent, err = suite.serv.GetArtworkByURL(ctx, url2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, pic := range aw2Ent.Pictures {
+		info := pic.TelegramInfo.Data()
+		info.SetMessage(-100777, 710+i, "old_mg2")
+		if err := suite.serv.UpdatePictureTelegramInfo(ctx, pic.ID, &info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw2ID+"?delete_telegram_messages=true", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting artwork with historical channel messages, got %d: %v", resp.StatusCode, body)
+	}
+	delData = body["data"].(map[string]any)
+	delTG, ok = delData["telegram"].(map[string]any)
 	delChats := delTG["chats"].([]any)
 	if !ok || delTG["deleted"] != true || len(delChats) != 1 || int64(delChats[0].(map[string]any)["chat_id"].(float64)) != -100777 || len(delChats[0].(map[string]any)["deleted_message_ids"].([]any)) != 2 {
 		t.Fatalf("expected telegram.deleted=true on historical chat -100777 with 2 message ids, got %v", delData)
@@ -1084,13 +1126,20 @@ func TestAdminAPI_TelegramMessageDeletionAndSyncArtworkDelete(t *testing.T) {
 	if pub.refreshCalls <= refreshBefore {
 		t.Fatalf("expected RefreshCaptionInChat to be triggered after deleting first picture from channel")
 	}
-	// Deleting the last remaining picture marks artwork_deleted=true.
+	// Deleting the last remaining picture marks artwork_deleted=true, and Telegram failure does not block it.
 	pic1ID := pics[1].(map[string]any)["id"].(string)
+	pub.deleteErr = errors.New(`telego: deleteMessages: api: 400 "Bad Request: message can't be deleted for everyone"`)
 	resp, body = doJSON(http.MethodDelete, "/api/v1/admin/artworks/"+aw3ID+"/pictures/"+pic1ID+"?delete_telegram_messages=true", nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 deleting last picture, got %d: %v", resp.StatusCode, body)
+		t.Fatalf("expected 200 deleting last picture even when telegram delete fails, got %d: %v", resp.StatusCode, body)
 	}
-	if body["data"].(map[string]any)["artwork_deleted"] != true {
+	lastPicData := body["data"].(map[string]any)
+	if lastPicData["artwork_deleted"] != true {
 		t.Fatalf("expected artwork_deleted=true when deleting last picture, got %v", body)
 	}
+	lastPicTG := lastPicData["telegram"].(map[string]any)
+	if lastPicTG["deleted"] != false || len(lastPicTG["failed_chats"].([]any)) != 1 || len(lastPicData["warnings"].([]any)) == 0 {
+		t.Fatalf("expected failed_chats + warnings on best-effort last picture delete, got %v", lastPicData)
+	}
+	pub.deleteErr = nil
 }

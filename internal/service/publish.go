@@ -66,14 +66,16 @@ type TelegramChatDeleteResult struct {
 	DeletedMessageIDs []int `json:"deleted_message_ids"`
 }
 
-type TelegramDeleteResult struct {
-	Deleted bool                       `json:"deleted"`
-	Chats   []TelegramChatDeleteResult `json:"chats,omitempty"`
+type TelegramChatError struct {
+	ChatID     int64  `json:"chat_id"`
+	MessageIDs []int  `json:"message_ids,omitempty"`
+	Error      string `json:"error"`
 }
 
-type TelegramChatError struct {
-	ChatID int64  `json:"chat_id"`
-	Error  string `json:"error"`
+type TelegramDeleteResult struct {
+	Deleted     bool                       `json:"deleted"`
+	Chats       []TelegramChatDeleteResult `json:"chats,omitempty"`
+	FailedChats []TelegramChatError        `json:"failed_chats,omitempty"`
 }
 
 type TelegramRecaptionResult struct {
