@@ -212,3 +212,47 @@ func TestFindSimilarPicturesUsesImseekAndExcludesSameArtwork(t *testing.T) {
 		t.Fatalf("expected only otherPicID from otherArt, got %+v", sims)
 	}
 }
+
+func TestSearchPicturesByImageLoadsFullArtworkWhenPictureArtworkNotPreloaded(t *testing.T) {
+	ctx := context.Background()
+	artID := ouid.New()
+	picID1 := ouid.New()
+	picID2 := ouid.New()
+
+	// Simulate GORM GetPictureByID Preload("Artwork", nil): Artwork is non-nil but lacks Pictures/Videos/Artist.
+	bareArtwork := &entity.Artwork{ID: artID, Title: "bare", SourceURL: "https://creator.fanbox.cc/posts/1"}
+	picFromGetByID := &entity.Picture{ID: picID1, ArtworkID: artID, Artwork: bareArtwork}
+
+	fullArtwork := &entity.Artwork{
+		ID:        artID,
+		Title:     "full",
+		SourceURL: "https://creator.fanbox.cc/posts/1",
+		Pictures: []*entity.Picture{
+			{ID: picID1, ArtworkID: artID, OrderIndex: 0},
+			{ID: picID2, ArtworkID: artID, OrderIndex: 1},
+		},
+	}
+
+	picRepo := &stubImseekPicRepo{
+		byID: map[ouid.OUID]*entity.Picture{picID1: picFromGetByID},
+	}
+	artRepo := &stubImseekArtRepo{
+		byID: map[ouid.OUID]*entity.Artwork{artID: fullArtwork},
+	}
+	eng := &stubImseekEngine{
+		enabled: true,
+		hits:    []imseek.Hit{{PictureID: picID1.Hex(), ArtworkID: artID.Hex(), Score: 0.95}},
+	}
+	serv := NewService(&stubImseekRepos{pics: picRepo, artRepo: artRepo}, nil, nil, nil, nil, runtimecfg.StorageConfig{}, WithImseek(eng))
+
+	hits, err := serv.SearchPicturesByImage(ctx, makeTestPNG(t), 10, 1)
+	if err != nil {
+		t.Fatalf("SearchPicturesByImage: %v", err)
+	}
+	if len(hits) != 1 {
+		t.Fatalf("expected 1 hit, got %d", len(hits))
+	}
+	if hits[0].Picture.Artwork == nil || len(hits[0].Picture.Artwork.Pictures) != 2 {
+		t.Fatalf("expected fully preloaded artwork with 2 pictures, got %+v", hits[0].Picture.Artwork)
+	}
+}

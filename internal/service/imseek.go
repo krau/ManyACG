@@ -204,12 +204,13 @@ func (s *Service) resolveImseekHit(ctx context.Context, h imseek.Hit) (*entity.P
 	}
 	pic, err := s.repos.Picture().GetPictureByID(ctx, oid)
 	if err == nil {
-		if pic.Artwork == nil {
+		if pic.Artwork == nil || len(pic.Artwork.Pictures) == 0 {
 			aw, awErr := s.repos.Artwork().GetArtworkByID(ctx, pic.ArtworkID)
-			if awErr != nil {
+			if awErr == nil {
+				pic.Artwork = aw
+			} else if pic.Artwork == nil {
 				return nil, nil
 			}
-			pic.Artwork = aw
 		}
 		return pic, nil
 	}
