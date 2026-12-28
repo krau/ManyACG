@@ -27,6 +27,11 @@ func ExtractAPIKey(ctx fiber.Ctx) string {
 
 // RequireAPIKey returns middleware that authenticates the API key and checks the required permission.
 func RequireAPIKey(perm shared.Permission) fiber.Handler {
+	return RequireAnyAPIKey(perm)
+}
+
+// RequireAnyAPIKey authenticates the API key and allows the request if the key has at least one of perms.
+func RequireAnyAPIKey(perms ...shared.Permission) fiber.Handler {
 	return func(ctx fiber.Ctx) error {
 		key := ExtractAPIKey(ctx)
 		if key == "" {
@@ -43,8 +48,19 @@ func RequireAPIKey(perm shared.Permission) fiber.Handler {
 		if keyEnt == nil {
 			return NewError(fiber.StatusUnauthorized, "invalid api key")
 		}
-		if !keyEnt.HasPermission(perm) {
-			return NewError(fiber.StatusForbidden, "api key does not have permission: "+perm.String())
+		allowed := false
+		for _, p := range perms {
+			if keyEnt.HasPermission(p) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			names := make([]string, len(perms))
+			for i, p := range perms {
+				names[i] = p.String()
+			}
+			return NewError(fiber.StatusForbidden, "api key does not have permission: "+strings.Join(names, " or "))
 		}
 		ctx.Locals(localKeyAPIKey, keyEnt)
 		return ctx.Next()

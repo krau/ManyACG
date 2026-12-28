@@ -59,12 +59,16 @@ func Register(router fiber.Router, cfg runtimecfg.RestConfig, app runtimecfg.App
 
 // RegisterAdmin mounts all programmatic admin/write endpoints under the given router (typically /api/v1/admin).
 func RegisterAdmin(admin fiber.Router, cfg runtimecfg.RestConfig, hasTelegramBot bool) {
+	admin.Post("/uploads", common.RequireAPIKey(shared.PermissionPostArtwork), HandleStageUpload)
+	admin.Delete("/uploads/:upload_id", common.RequireAPIKey(shared.PermissionPostArtwork), HandleDeleteStagedUpload)
+
 	artworks := admin.Group("/artworks")
 	artworks.Post("/fetch", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleFetchArtwork)
 	artworks.Get("/cache/:cache_id/picture/:index", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleGetCachedArtworkPicture)
 	artworks.Delete("/cache", common.RequireAPIKey(shared.PermissionEditArtwork), HandleRefreshArtworkCache)
-	artworks.Post("/dedup", common.RequireAPIKey(shared.PermissionFetchArtwork), HandleDedupArtwork)
+	artworks.Post("/dedup", common.RequireAnyAPIKey(shared.PermissionFetchArtwork, shared.PermissionPostArtwork), HandleDedupArtwork)
 	artworks.Post("/publish", common.RequireAPIKey(shared.PermissionPostArtwork), HandlePublishArtwork)
+	artworks.Post("/import", common.RequireAPIKey(shared.PermissionPostArtwork), HandleImportArtwork)
 	artworks.Get("/publish/jobs/:job_id", common.RequireAPIKey(shared.PermissionPostArtwork), HandleGetPublishJob)
 
 	artworks.Patch("/:id", common.RequireAPIKey(shared.PermissionEditArtwork), HandlePatchArtwork)

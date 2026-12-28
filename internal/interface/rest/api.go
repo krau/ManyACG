@@ -63,7 +63,7 @@ func WithPublishJobManager(mgr *service.PublishJobManager) RestAppOption {
 const (
 	pictureFileRoutePrefix = "/api/v1/picture/file/"
 	ssrBypassHeader        = "X-SSR-Bypass"
-	adminMaxBodyLimit      = 35 << 20 // 35 MiB to accommodate 32 MiB multipart dedup uploads
+	adminMaxBodyLimit      = 256 << 20 // 256 MiB to accommodate up to 200 MiB video uploads and multipart imports
 )
 
 func shouldBypassLimiter(c fiber.Ctx, bypassToken string) bool {

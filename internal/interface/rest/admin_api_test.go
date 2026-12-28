@@ -148,7 +148,7 @@ func (p *testChannelPub) PublishArtwork(_ context.Context, aw *entity.CachedArtw
 	if p.publishErr != nil {
 		return nil, p.publishErr
 	}
-	out := make([]service.TelegramPublishedMedia, 0, len(aw.Pictures))
+	out := make([]service.TelegramPublishedMedia, 0, len(aw.Pictures)+len(aw.Videos))
 	for i := range aw.Pictures {
 		p.nextID++
 		out = append(out, service.TelegramPublishedMedia{
@@ -157,6 +157,17 @@ func (p *testChannelPub) PublishArtwork(_ context.Context, aw *entity.CachedArtw
 			ChatID:     p.ChannelID(),
 			MessageID:  p.nextID,
 			FileID:     fmt.Sprintf("f%d", p.nextID),
+			MessageURL: p.ChannelMessageURL(p.nextID),
+		})
+	}
+	for i := range aw.Videos {
+		p.nextID++
+		out = append(out, service.TelegramPublishedMedia{
+			MediaType:  service.PublishedMediaTypeVideo,
+			Index:      i,
+			ChatID:     p.ChannelID(),
+			MessageID:  p.nextID,
+			FileID:     fmt.Sprintf("v%d", p.nextID),
 			MessageURL: p.ChannelMessageURL(p.nextID),
 		})
 	}
@@ -1142,4 +1153,383 @@ func TestAdminAPI_TelegramMessageDeletionAndSyncArtworkDelete(t *testing.T) {
 		t.Fatalf("expected failed_chats + warnings on best-effort last picture delete, got %v", lastPicData)
 	}
 	pub.deleteErr = nil
+}
+
+func makeMinimalMP4Bytes() []byte {
+	// Minimal ISO BMFF ftyp box recognized as video/mp4 by mimetype.DetectReader.
+	return []byte{
+		0x00, 0x00, 0x00, 0x18, // box size = 24
+		'f', 't', 'y', 'p',
+		'i', 's', 'o', 'm', // major brand
+		0x00, 0x00, 0x02, 0x00, // minor version
+		'i', 's', 'o', 'm', // compatible brand 1
+		'm', 'p', '4', '1', // compatible brand 2
+	}
+}
+
+func TestAdminAPI_ManualUploadAndImportFlow(t *testing.T) {
+	suite := newRestTestSuite(t, runtimecfg.RestConfig{
+		Enable:    true,
+		Addr:      "127.0.0.1:8080",
+		AdminAddr: "127.0.0.1:8081",
+	}, true)
+	ctx := context.Background()
+	if _, err := suite.serv.CreateApiKey(ctx, "key_post", []shared.Permission{shared.PermissionFetchArtwork, shared.PermissionPostArtwork}, "importer"); err != nil {
+		t.Fatal(err)
+	}
+
+	adminApp := suite.restApp.AdminApp()
+	doJSON := func(method, path string, payload any) (*http.Response, map[string]any) {
+		var bodyReader io.Reader
+		if payload != nil {
+			raw, _ := json.Marshal(payload)
+			bodyReader = bytes.NewReader(raw)
+		}
+		req := httptest.NewRequest(method, path, bodyReader)
+		req.Header.Set("X-API-KEY", "key_post")
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := adminApp.Test(req)
+		if err != nil {
+			t.Fatalf("request %s %s failed: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out
+	}
+	uploadFile := func(filename string, content []byte) (*http.Response, map[string]any) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		fw, err := w.CreateFormFile("file", filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write(content)
+		_ = w.Close()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/uploads", &buf)
+		req.Header.Set("X-API-KEY", "key_post")
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		resp, err := adminApp.Test(req)
+		if err != nil {
+			t.Fatalf("upload %s failed: %v", filename, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out
+	}
+
+	// 1. Upload validation: reject non-media files, accept PNG image and MP4 video, support delete.
+	resp, _ := uploadFile("bad.txt", []byte("not a valid image or video"))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported file type, got %d", resp.StatusCode)
+	}
+
+	png1 := makePNGBytes(t, 64, 48, 11)
+	png2 := makePNGBytes(t, 50, 50, 77)
+	mp4Bytes := makeMinimalMP4Bytes()
+
+	resp, body := uploadFile("discard.png", png1)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 uploading discard.png, got %d: %v", resp.StatusCode, body)
+	}
+	discardID := body["data"].(map[string]any)["upload_id"].(string)
+	resp, _ = doJSON(http.MethodDelete, "/api/v1/admin/uploads/"+discardID, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting staged upload, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(http.MethodDelete, "/api/v1/admin/uploads/"+discardID, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting already-deleted staged upload, got %d", resp.StatusCode)
+	}
+
+	// 2. Two-stage Fanbox import (image + video), auto-inferred source_type="fanbox", staged dedup, dry_run, then publish.
+	resp, body = uploadFile("page0.png", png1)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload page0.png failed: %d %v", resp.StatusCode, body)
+	}
+	imgData := body["data"].(map[string]any)
+	imgUploadID := imgData["upload_id"].(string)
+	if imgData["kind"] != "image" || int(imgData["width"].(float64)) != 64 || int(imgData["height"].(float64)) != 48 {
+		t.Fatalf("unexpected staged image metadata: %v", imgData)
+	}
+
+	resp, body = uploadFile("clip.mp4", mp4Bytes)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload clip.mp4 failed: %d %v", resp.StatusCode, body)
+	}
+	vidData := body["data"].(map[string]any)
+	vidUploadID := vidData["upload_id"].(string)
+	if vidData["kind"] != "video" || vidData["mime_type"] != "video/mp4" {
+		t.Fatalf("unexpected staged video metadata: %v", vidData)
+	}
+
+	// Staged dedup endpoint works with mixed image + video upload_ids.
+	resp, body = doJSON(http.MethodPost, "/api/v1/admin/artworks/dedup", map[string]any{
+		"upload_ids": []string{imgUploadID, vidUploadID},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on staged upload dedup, got %d: %v", resp.StatusCode, body)
+	}
+	if len(body["data"].(map[string]any)["results"].([]any)) != 2 {
+		t.Fatalf("expected 2 dedup result entries, got %v", body)
+	}
+
+	fanboxURL := "https://creator.fanbox.cc/posts/123456"
+	// Dry-run reports explicit would_conflict=false and does not consume upload_ids.
+	resp, body = doJSON(http.MethodPost, "/api/v1/admin/artworks/import", map[string]any{
+		"source_url": fanboxURL,
+		"title":      "Fanbox Paid Set",
+		"r18":        true,
+		"tags":       []string{"fanbox", "#original"},
+		"artist":     map[string]any{"name": "CreatorA", "username": "creator"},
+		"upload_ids": []string{imgUploadID, vidUploadID},
+		"dry_run":    true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on import dry_run, got %d: %v", resp.StatusCode, body)
+	}
+	dryData := body["data"].(map[string]any)
+	if wc, ok := dryData["would_conflict"]; !ok || wc != false {
+		t.Fatalf("expected explicit would_conflict=false on import dry_run, got %v", dryData)
+	}
+
+	// Real two-stage import succeeds, stores image & video, posts to Telegram, and consumes upload_ids.
+	resp, body = doJSON(http.MethodPost, "/api/v1/admin/artworks/import", map[string]any{
+		"source_url": fanboxURL,
+		"title":      "Fanbox Paid Set",
+		"r18":        true,
+		"tags":       []string{"fanbox", "#original"},
+		"artist":     map[string]any{"name": "CreatorA", "username": "creator"},
+		"upload_ids": []string{imgUploadID, vidUploadID},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on fanbox import, got %d: %v", resp.StatusCode, body)
+	}
+	impData := body["data"].(map[string]any)
+	awMap := impData["artwork"].(map[string]any)
+	if awMap["source_type"] != "fanbox" || awMap["source_url"] != fanboxURL || awMap["r18"] != true {
+		t.Fatalf("unexpected imported fanbox artwork: %v", awMap)
+	}
+	tgMap := impData["telegram"].(map[string]any)
+	if tgMap["posted"] != true || len(tgMap["messages"].([]any)) != 2 {
+		t.Fatalf("expected 2 telegram messages (1 photo + 1 video), got %v", tgMap)
+	}
+	// Verify DB entity has both picture and video persisted with storage details.
+	savedFanbox, err := suite.serv.GetArtworkByURL(ctx, fanboxURL)
+	if err != nil {
+		t.Fatalf("failed to load imported fanbox artwork from DB: %v", err)
+	}
+	if len(savedFanbox.Pictures) != 1 || len(savedFanbox.Videos) != 1 || savedFanbox.Videos[0].OriginalStorage.Data().Path == "" {
+		t.Fatalf("expected 1 picture and 1 stored video in DB, got pics=%d videos=%d", len(savedFanbox.Pictures), len(savedFanbox.Videos))
+	}
+	existingArtistID := savedFanbox.ArtistID.Hex()
+	// Consumed upload_id is gone (404).
+	resp, _ = doJSON(http.MethodDelete, "/api/v1/admin/uploads/"+imgUploadID, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected consumed upload_id to return 404, got %d", resp.StatusCode)
+	}
+
+	// Duplicate source_url import returns 409 already_exists.
+	resp, body = uploadFile("dup.png", png2)
+	dupUploadID := body["data"].(map[string]any)["upload_id"].(string)
+	resp, body = doJSON(http.MethodPost, "/api/v1/admin/artworks/import", map[string]any{
+		"source_url": fanboxURL,
+		"upload_ids": []string{dupUploadID},
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate fanbox source_url, got %d: %v", resp.StatusCode, body)
+	}
+
+	// 3. Single-step multipart import with NO source_url and NO artist -> Unknown artist + manyacg://manual/<id>.
+	doMultipartImport := func(metaJSON string, files map[string][]byte) (*http.Response, map[string]any) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		if metaJSON != "" {
+			_ = w.WriteField("metadata", metaJSON)
+		}
+		for name, content := range files {
+			fw, err := w.CreateFormFile("files", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = fw.Write(content)
+		}
+		_ = w.Close()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/artworks/import", &buf)
+		req.Header.Set("X-API-KEY", "key_post")
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		resp, err := adminApp.Test(req)
+		if err != nil {
+			t.Fatalf("multipart import failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out
+	}
+
+	resp, body = doMultipartImport("", map[string][]byte{"mystery1.png": png1})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on sourceless/artistless multipart import, got %d: %v", resp.StatusCode, body)
+	}
+	m1 := body["data"].(map[string]any)["artwork"].(map[string]any)
+	if !strings.HasPrefix(m1["source_url"].(string), "manyacg://manual/") || m1["source_type"] != "manual" || m1["title"] != "Untitled" {
+		t.Fatalf("unexpected manual artwork metadata: %v", m1)
+	}
+	m1Artist := m1["artist"].(map[string]any)
+	if m1Artist["name"] != "Unknown" || m1Artist["uid"] != "unknown" {
+		t.Fatalf("expected Unknown artist fallback, got %v", m1Artist)
+	}
+
+	// Second artistless import reuses the exact same Unknown artist record.
+	resp, body = doMultipartImport(`{"title":"Second Mystery","skip_telegram":true}`, map[string][]byte{"mystery2.png": png2})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on second artistless multipart import, got %d: %v", resp.StatusCode, body)
+	}
+	m2Artist := body["data"].(map[string]any)["artwork"].(map[string]any)["artist"].(map[string]any)
+	if m2Artist["id"] != m1Artist["id"] {
+		t.Fatalf("expected both artistless imports to share one Unknown artist, got %v vs %v", m1Artist["id"], m2Artist["id"])
+	}
+
+	// 4. Async import reusing an existing artist_id (via dupUploadID that was preserved after the 409 above).
+	resp, body = doJSON(http.MethodPost, "/api/v1/admin/artworks/import", map[string]any{
+		"source_url": "https://fantia.jp/posts/99999",
+		"title":      "Fantia Async Set",
+		"artist_id":  existingArtistID,
+		"upload_ids": []string{dupUploadID},
+		"async":      true,
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 on async import, got %d: %v", resp.StatusCode, body)
+	}
+	jobID := body["data"].(map[string]any)["job_id"].(string)
+	suite.jobMgr.Wait(5 * time.Second)
+
+	resp, body = doJSON(http.MethodGet, "/api/v1/admin/artworks/publish/jobs/"+jobID, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 polling async import job, got %d: %v", resp.StatusCode, body)
+	}
+	jobData := body["data"].(map[string]any)
+	if jobData["status"] != string(service.PublishJobStatusSucceeded) || jobData["stage"] != string(service.PublishStageCompleted) || jobData["artwork_id"] == "" {
+		t.Fatalf("expected succeeded/completed async import job, got %v", jobData)
+	}
+	savedFantia, err := suite.serv.GetArtworkByURL(ctx, "https://fantia.jp/posts/99999")
+	if err != nil {
+		t.Fatalf("failed to load async imported fantia artwork: %v", err)
+	}
+	if savedFantia.SourceType != shared.SourceTypeFantia || savedFantia.ArtistID.Hex() != existingArtistID {
+		t.Fatalf("expected fantia source_type and reused artist_id %s, got type=%s artist_id=%s", existingArtistID, savedFantia.SourceType, savedFantia.ArtistID.Hex())
+	}
+
+	// 5. Regression checks for Critical/High/Medium review findings:
+	// 5a (H2): Reject embedded credentials and empty host; case-insensitive host dedup catches duplicate URL.
+	resp, body = uploadFile("u_h2.png", png1)
+	h2UploadID := body["data"].(map[string]any)["upload_id"].(string)
+	resp, _ = doJSON(http.MethodPost, "/api/v1/admin/artworks/import", map[string]any{
+		"source_url": "https://user:secret@creator.fanbox.cc/posts/777",
+		"upload_ids": []string{h2UploadID},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on source_url with embedded credentials, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(http.MethodPost, "/api/v1/admin/artworks/import", map[string]any{
+		"source_url": "HTTPS://CREATOR.FANBOX.CC/posts/123456",
+		"upload_ids": []string{h2UploadID},
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on case-differing duplicate source_url host, got %d", resp.StatusCode)
+	}
+	_, _ = doJSON(http.MethodDelete, "/api/v1/admin/uploads/"+h2UploadID, nil)
+
+	// 5b (C1): Two artistless artworks importing identical image bytes get distinct storage paths; deleting A preserves B's file.
+	resp, body = doMultipartImport(`{"title":"DupBytesA","skip_telegram":true,"dedup_policy":"ignore"}`, map[string][]byte{"same.png": png1})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("import DupBytesA failed: %d %v", resp.StatusCode, body)
+	}
+	dupAID := body["data"].(map[string]any)["artwork"].(map[string]any)["id"].(string)
+	resp, body = doMultipartImport(`{"title":"DupBytesB","skip_telegram":true,"dedup_policy":"ignore"}`, map[string][]byte{"same.png": png1})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("import DupBytesB failed: %d %v", resp.StatusCode, body)
+	}
+	dupBURL := body["data"].(map[string]any)["artwork"].(map[string]any)["source_url"].(string)
+	if _, err := suite.serv.CreateApiKey(ctx, "key_del", []shared.Permission{shared.PermissionDeleteArtwork}, "deleter"); err != nil {
+		t.Fatal(err)
+	}
+	delAReq := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/artworks/"+dupAID, nil)
+	delAReq.Header.Set("X-API-KEY", "key_del")
+	delAResp, err := adminApp.Test(delAReq)
+	if err != nil || delAResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete DupBytesA failed: status=%v err=%v", delAResp, err)
+	}
+	_ = delAResp.Body.Close()
+	dupBEnt, err := suite.serv.GetArtworkByURL(ctx, dupBURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc, err := suite.serv.StorageGetFile(ctx, *dupBEnt.Pictures[0].StorageInfo.Data().Original); err != nil {
+		t.Fatalf("expected DupBytesB storage file to survive deletion of DupBytesA, got err=%v", err)
+	} else {
+		_ = rc.Close()
+	}
+
+	// 5c (H4): Deleting the sole picture of a mixed image+video artwork preserves the artwork and video.
+	fanboxPicID := savedFanbox.Pictures[0].ID.Hex()
+	delPicReq := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/artworks/"+savedFanbox.ID.Hex()+"/pictures/"+fanboxPicID, nil)
+	delPicReq.Header.Set("X-API-KEY", "key_del")
+	delPicResp, err := adminApp.Test(delPicReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var delPicBody map[string]any
+	_ = json.NewDecoder(delPicResp.Body).Decode(&delPicBody)
+	_ = delPicResp.Body.Close()
+	if delPicResp.StatusCode != http.StatusOK || delPicBody["data"].(map[string]any)["artwork_deleted"] != false {
+		t.Fatalf("expected mixed-media artwork to survive deletion of its only picture, got status=%d body=%v", delPicResp.StatusCode, delPicBody)
+	}
+
+	// 5d (C2): Public GET /api/v1/artwork/:id does not panic on video-only artwork.
+	pubGetReq := httptest.NewRequest(http.MethodGet, "/api/v1/artwork/"+savedFanbox.ID.Hex(), nil)
+	pubGetResp, err := suite.restApp.MainApp().Test(pubGetReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pubGetResp.Body.Close()
+	if pubGetResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on public GET /api/v1/artwork/:id for video-only artwork, got %d", pubGetResp.StatusCode)
+	}
+
+	// 5e (M5): post_artwork-only key can call /dedup with upload_ids (200) but not with source_url (403).
+	if _, err := suite.serv.CreateApiKey(ctx, "key_post_only_dedup", []shared.Permission{shared.PermissionPostArtwork}, "post-only"); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = uploadFile("perm_dedup.png", png2)
+	permUploadID := body["data"].(map[string]any)["upload_id"].(string)
+	rawDedup, _ := json.Marshal(map[string]any{"upload_ids": []string{permUploadID}})
+	dedupReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/artworks/dedup", bytes.NewReader(rawDedup))
+	dedupReq.Header.Set("X-API-KEY", "key_post_only_dedup")
+	dedupReq.Header.Set("Content-Type", "application/json")
+	dedupResp, err := adminApp.Test(dedupReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dedupResp.Body.Close()
+	if dedupResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for post_artwork-only key calling /dedup with upload_ids, got %d", dedupResp.StatusCode)
+	}
+	rawURLDedup, _ := json.Marshal(map[string]any{"source_url": "https://pixiv.test/artworks/1"})
+	urlDedupReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/artworks/dedup", bytes.NewReader(rawURLDedup))
+	urlDedupReq.Header.Set("X-API-KEY", "key_post_only_dedup")
+	urlDedupReq.Header.Set("Content-Type", "application/json")
+	urlDedupResp, err := adminApp.Test(urlDedupReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = urlDedupResp.Body.Close()
+	if urlDedupResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for post_artwork-only key calling /dedup with source_url, got %d", urlDedupResp.StatusCode)
+	}
+	_, _ = doJSON(http.MethodDelete, "/api/v1/admin/uploads/"+permUploadID, nil)
 }

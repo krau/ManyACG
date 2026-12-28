@@ -24,6 +24,7 @@ import (
 	"github.com/krau/ManyACG/internal/infra/kvstor"
 	"github.com/krau/ManyACG/internal/interface/rest/common"
 	"github.com/krau/ManyACG/internal/service"
+	"github.com/krau/ManyACG/internal/shared"
 	"github.com/krau/ManyACG/internal/shared/errs"
 	"github.com/krau/ManyACG/pkg/log"
 	"github.com/unvgo/ouid"
@@ -181,12 +182,13 @@ func HandleGetCachedArtworkPicture(ctx fiber.Ctx) error {
 }
 
 type RequestDedupArtwork struct {
-	SourceURL      string  `json:"source_url"`
-	CacheID        string  `json:"cache_id"`
-	PictureIndexes []int   `json:"picture_indexes"`
-	All            bool    `json:"all"`
-	Limit          int     `json:"limit"`
-	MinScore       float32 `json:"min_score"`
+	SourceURL      string   `json:"source_url"`
+	CacheID        string   `json:"cache_id"`
+	UploadIDs      []string `json:"upload_ids"`
+	PictureIndexes []int    `json:"picture_indexes"`
+	All            bool     `json:"all"`
+	Limit          int      `json:"limit"`
+	MinScore       float32  `json:"min_score"`
 }
 
 type ResponseDedupPictureResult struct {
@@ -209,6 +211,9 @@ func HandleDedupArtwork(ctx fiber.Ctx) error {
 
 	// Multipart upload mode.
 	if strings.HasPrefix(strings.ToLower(ctx.Get(fiber.HeaderContentType)), "multipart/form-data") {
+		if keyEnt := common.GetAuthenticatedAPIKey(ctx); keyEnt != nil && !keyEnt.HasPermission(shared.PermissionFetchArtwork) && !keyEnt.HasPermission(shared.PermissionPostArtwork) {
+			return common.NewError(fiber.StatusForbidden, "api key does not have permission: fetch_artwork or post_artwork")
+		}
 		fh, err := ctx.FormFile("file")
 		if err != nil {
 			return common.NewError(fiber.StatusBadRequest, "file field is required for multipart dedup")
@@ -303,15 +308,52 @@ func HandleDedupArtwork(ctx fiber.Ctx) error {
 	if err := ctx.Bind().JSON(req); err != nil {
 		return common.NewError(fiber.StatusBadRequest, "invalid JSON request body")
 	}
-	sourceURL, err := resolveSourceURL(requestCtx, serv, store, req.SourceURL, req.CacheID)
-	if err != nil {
-		return err
-	}
 	limit, err := validateDedupLimit(req.Limit)
 	if err != nil {
 		return err
 	}
 	if err := validateMinScore("min_score", req.MinScore); err != nil {
+		return err
+	}
+
+	if len(req.UploadIDs) > 0 {
+		if keyEnt := common.GetAuthenticatedAPIKey(ctx); keyEnt != nil && !keyEnt.HasPermission(shared.PermissionPostArtwork) {
+			return common.NewError(fiber.StatusForbidden, "dedup with upload_ids requires permission: "+shared.PermissionPostArtwork.String())
+		}
+		if strings.TrimSpace(req.SourceURL) != "" || strings.TrimSpace(req.CacheID) != "" {
+			return common.NewError(fiber.StatusBadRequest, "upload_ids cannot be combined with source_url or cache_id")
+		}
+		hitMap, err := serv.DedupStagedUploads(safeCtx, store, req.UploadIDs, limit, req.MinScore)
+		if err != nil {
+			return mapUploadOrImportError(err)
+		}
+		indexes := make([]int, 0, len(hitMap))
+		for idx := range hitMap {
+			indexes = append(indexes, idx)
+		}
+		sort.Ints(indexes)
+		results := make([]ResponseDedupPictureResult, 0, len(indexes))
+		for _, idx := range indexes {
+			hits := hitMap[idx]
+			if hits == nil {
+				hits = []service.SimilarPictureHit{}
+			}
+			results = append(results, ResponseDedupPictureResult{
+				PictureIndex: idx,
+				Hits:         hits,
+			})
+		}
+		return ctx.JSON(common.NewSuccess(&ResponseDedupArtwork{
+			Results: results,
+		}))
+	}
+
+	if keyEnt := common.GetAuthenticatedAPIKey(ctx); keyEnt != nil && !keyEnt.HasPermission(shared.PermissionFetchArtwork) {
+		return common.NewError(fiber.StatusForbidden, "dedup with source_url or cache_id requires permission: "+shared.PermissionFetchArtwork.String())
+	}
+
+	sourceURL, err := resolveSourceURL(requestCtx, serv, store, req.SourceURL, req.CacheID)
+	if err != nil {
 		return err
 	}
 
@@ -540,11 +582,8 @@ func HandleGetPublishJob(ctx fiber.Ctx) error {
 
 func mapPublishError(err error) error {
 	if se, ok := errors.AsType[*service.PublishStageError](err); ok {
-		log.Warn("publish stage failed", "stage", se.Stage, "code", se.Code, "err", se.Cause)
-		return common.NewErrorWithData(fiber.StatusBadGateway, se.Message, map[string]any{
-			"code":  se.Code,
-			"stage": se.Stage,
-		})
+		log.Warn("publish stage failed", "stage", se.Stage, "code", se.Code, "reason", se.Message)
+		return common.NewErrorWithData(fiber.StatusBadGateway, se.Message, stageErrorResponseData(se))
 	}
 	if ae, ok := errors.AsType[*service.AlreadyExistsError](err); ok {
 		data := map[string]any{"code": "already_exists"}
