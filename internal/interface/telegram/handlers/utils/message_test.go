@@ -116,3 +116,12 @@ func TestArtworkHTMLCaptionManualSourceURL(t *testing.T) {
 		t.Fatalf("expected HTTP source_url to emit clickable link, got %q", gotFanbox)
 	}
 }
+
+func TestFormatArtworkTitleHTML(t *testing.T) {
+	if got := FormatArtworkTitleHTML("https://creator.fanbox.cc/posts/1", "A & B"); got != `<a href="https://creator.fanbox.cc/posts/1">A &amp; B</a>` {
+		t.Fatalf("unexpected HTTP title HTML: %q", got)
+	}
+	if got := FormatArtworkTitleHTML("manyacg://manual/678901234567890123456789", "A & B"); got != `<b>A &amp; B</b>` {
+		t.Fatalf("unexpected manual title HTML: %q", got)
+	}
+}

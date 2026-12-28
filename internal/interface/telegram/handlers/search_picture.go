@@ -88,9 +88,8 @@ func getDBSearchResultText(ctx context.Context, serv *service.Service, meta *met
 			continue
 		}
 		shown++
-		body.WriteString(fmt.Sprintf("<a href=\"%s\">%s</a> · 第 %d 张\n",
-			picture.Artwork.GetSourceURL(),
-			utils.EscapeHTML(picture.Artwork.GetTitle()),
+		body.WriteString(fmt.Sprintf("%s · 第 %d 张\n",
+			utils.FormatArtworkTitleHTML(picture.Artwork.GetSourceURL(), picture.Artwork.GetTitle()),
 			picture.OrderIndex+1,
 		))
 		if meta.ChannelAvailable() && picture.TelegramInfo.Data().MessageID(meta.ChannelChatID().ID) != 0 {

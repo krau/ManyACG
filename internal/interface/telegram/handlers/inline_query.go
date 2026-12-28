@@ -1,12 +1,14 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 
 	"github.com/krau/ManyACG/internal/interface/telegram/handlers/utils"
 	"github.com/krau/ManyACG/internal/service"
 	"github.com/krau/ManyACG/internal/shared"
+	"github.com/krau/ManyACG/internal/shared/errs"
 	"github.com/krau/ManyACG/pkg/log"
 	"github.com/krau/ManyACG/pkg/strutil"
 	"github.com/samber/oops"
@@ -27,27 +29,37 @@ func InlineQuery(ctx *telegohandler.Context, inlineQuery telego.InlineQuery) err
 	if err != nil {
 		return err
 	}
-	if url := serv.FindSourceURL(queryText); url != "" {
-		artwork, err := serv.GetOrFetchCachedArtwork(ctx, url)
-		if err != nil {
+	if url := serv.FindSourceURLInText(ctx, queryText); url != "" {
+		var artwork shared.ArtworkLike
+		if published, err := serv.GetArtworkByURL(ctx, url); err == nil && published != nil {
+			artwork = published
+		} else if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
 			ctx.Bot().AnswerInlineQuery(ctx, telegoutil.InlineQuery(inlineQuery.ID, telegoutil.ResultArticle(ouid.New().Hex(), "获取作品失败", telegoutil.TextMessage(url))))
 			return nil
+		} else {
+			cached, err := serv.GetOrFetchCachedArtwork(ctx, url)
+			if err != nil {
+				ctx.Bot().AnswerInlineQuery(ctx, telegoutil.InlineQuery(inlineQuery.ID, telegoutil.ResultArticle(ouid.New().Hex(), "获取作品失败", telegoutil.TextMessage(url))))
+				return nil
+			}
+			artwork = cached
 		}
-		pics := artwork.Artwork.Data().Pictures
+		pics := artwork.GetPictures()
 		results := make([]telego.InlineQueryResult, 0, min(len(pics), 48))
 		caption := utils.ArtworkHTMLCaption(artwork)
 		for _, picture := range pics {
-			if picFileId := picture.TelegramInfo.FileID(meta.BotID(), shared.TelegramMediaTypePhoto); picFileId != "" {
+			if picFileId := picture.GetTelegramInfo().FileID(meta.BotID(), shared.TelegramMediaTypePhoto); picFileId != "" {
 				result := telegoutil.ResultCachedPhoto(ouid.New().Hex(), picFileId).WithCaption(caption).WithParseMode(telego.ModeHTML)
 				results = append(results, result)
 				continue
 			}
-			photoURL := utils.TelegramPhotoProxyURL(picture.Original, picture.Width, picture.Height)
+			w, h := picture.GetSize()
+			photoURL := utils.TelegramPhotoProxyURL(picture.GetOriginal(), w, h)
 			if photoURL == "" {
 				continue
 			}
 			result := telegoutil.ResultPhoto(ouid.New().Hex(),
-				photoURL, picture.Thumbnail).WithCaption(caption).WithParseMode(telego.ModeHTML)
+				photoURL, picture.GetThumbnail()).WithCaption(caption).WithParseMode(telego.ModeHTML)
 			results = append(results, result)
 		}
 		if err := ctx.Bot().AnswerInlineQuery(ctx, &telego.AnswerInlineQueryParams{
@@ -88,7 +100,7 @@ func InlineQuery(ctx *telegohandler.Context, inlineQuery telego.InlineQuery) err
 		result := telegoutil.
 			ResultCachedPhoto(ouid.New().Hex(),
 				picture.TelegramInfo.Data().FileID(meta.BotID(), shared.TelegramMediaTypePhoto)).
-			WithCaption(fmt.Sprintf("<a href=\"%s\">%s</a>", artwork.SourceURL, utils.EscapeHTML(artwork.Title))).
+			WithCaption(utils.FormatArtworkTitleHTML(artwork.SourceURL, artwork.Title)).
 			WithParseMode(telego.ModeHTML).WithReplyMarkup(telegoutil.InlineKeyboard(utils.GetPostedArtworkInlineKeyboardButton(artwork, meta)))
 		results = append(results, result)
 	}

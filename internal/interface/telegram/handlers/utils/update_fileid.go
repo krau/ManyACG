@@ -41,3 +41,53 @@ func UpdateCachedArtworkFileID(ctx context.Context,
 	}
 	return serv.UpdateCachedArtwork(ctx, artwork)
 }
+
+func UpdateArtworkFileID(ctx context.Context,
+	results []MediaGroupResultMessage,
+	serv *service.Service,
+	meta *metautil.MetaData,
+	artwork *entity.Artwork) error {
+	for _, msg := range results {
+		if msg.FileID == "" {
+			continue
+		}
+		switch msg.Type {
+		case MediaResultTypePhoto:
+			if msg.Index < 0 || len(artwork.Pictures) <= msg.Index {
+				log.Warnf("picture index out of range: %d/%d", msg.Index, len(artwork.Pictures))
+				continue
+			}
+			pic := artwork.Pictures[msg.Index]
+			tginfo := pic.TelegramInfo.Data()
+			tginfo.SetFileID(meta.BotID(), shared.TelegramMediaTypePhoto, msg.FileID)
+			if err := serv.UpdatePictureTelegramInfo(ctx, pic.ID, &tginfo); err != nil {
+				return err
+			}
+		case MediaResultTypeUgoira:
+			if msg.Index < 0 || len(artwork.UgoiraMetas) <= msg.Index {
+				log.Warnf("ugoira index out of range: %d/%d", msg.Index, len(artwork.UgoiraMetas))
+				continue
+			}
+			ugo := artwork.UgoiraMetas[msg.Index]
+			tginfo := ugo.TelegramInfo.Data()
+			tginfo.SetFileID(meta.BotID(), shared.TelegramMediaTypeVideo, msg.FileID)
+			if err := serv.UpdateUgoiraTelegramInfo(ctx, ugo.ID, &tginfo); err != nil {
+				return err
+			}
+		case MediaResultTypeVideo:
+			if msg.Index < 0 || len(artwork.Videos) <= msg.Index {
+				log.Warnf("video index out of range: %d/%d", msg.Index, len(artwork.Videos))
+				continue
+			}
+			vid := artwork.Videos[msg.Index]
+			tginfo := vid.TelegramInfo.Data()
+			tginfo.SetFileID(meta.BotID(), shared.TelegramMediaTypeVideo, msg.FileID)
+			if err := serv.UpdateVideoTelegramInfo(ctx, vid.ID, &tginfo); err != nil {
+				return err
+			}
+		default:
+			log.Errorf("unknown media result type: %d", msg.Type)
+		}
+	}
+	return nil
+}

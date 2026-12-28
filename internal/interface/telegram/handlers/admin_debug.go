@@ -25,7 +25,7 @@ func DumpArtworkInfo(ctx *telegohandler.Context, message telego.Message) error {
 		utils.ReplyMessageWithHTML(ctx, message, helpText)
 		return nil
 	}
-	sourceURL := utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+	sourceURL := utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	if sourceURL == "" {
 		utils.ReplyMessageWithHTML(ctx, message, "回复的消息中没有支持的链接, 命令帮助:\n"+helpText)
 		return nil

@@ -82,7 +82,7 @@ func (m HandlerManager) Register(hg *telegohandler.HandlerGroup) {
 		if update.Message.ViaBot != nil && update.Message.ViaBot.Username == m.BotUsername() {
 			return ctx.Err()
 		}
-		if url := utils.FindSourceURLInMessage(m.Service, update.Message); url != "" {
+		if url := utils.FindSourceURLInMessage(ctx, m.Service, update.Message); url != "" {
 			ctx = ctx.WithValue("source_url", url)
 			return ctx.Next(update)
 		}

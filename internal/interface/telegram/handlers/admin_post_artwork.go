@@ -166,7 +166,7 @@ func PostArtworkCommand(ctx *telegohandler.Context, message telego.Message) erro
 	var selArgs []string
 	for _, arg := range args {
 		if sourceURL == "" {
-			if found := serv.FindSourceURL(arg); found != "" {
+			if found := serv.FindSourceURLInText(ctx, arg); found != "" {
 				sourceURL = found
 				continue
 			}
@@ -174,7 +174,7 @@ func PostArtworkCommand(ctx *telegohandler.Context, message telego.Message) erro
 		selArgs = append(selArgs, arg)
 	}
 	if sourceURL == "" && message.ReplyToMessage != nil {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	}
 	if sourceURL == "" {
 		utils.ReplyMessage(ctx, message, "不支持的链接")

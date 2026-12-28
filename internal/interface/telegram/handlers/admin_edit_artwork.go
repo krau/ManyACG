@@ -28,9 +28,9 @@ func ToggleArtworkR18(ctx *telegohandler.Context, message telego.Message) error 
 	}
 	var sourceURL string
 	if message.ReplyToMessage != nil {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	} else {
-		sourceURL = serv.FindSourceURL(message.Text)
+		sourceURL = serv.FindSourceURLInText(ctx, message.Text)
 	}
 	if sourceURL == "" {
 		helpText := `
@@ -67,9 +67,9 @@ func SetArtworkTags(ctx *telegohandler.Context, message telego.Message) error {
 
 	var sourceURL string
 	if message.ReplyToMessage != nil {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	} else {
-		sourceURL = serv.FindSourceURL(message.Text)
+		sourceURL = serv.FindSourceURLInText(ctx, message.Text)
 	}
 	if sourceURL == "" {
 		utils.ReplyMessage(ctx, message, "请回复一条消息, 或者指定作品链接")
@@ -224,9 +224,9 @@ func EditArtworkTitle(ctx *telegohandler.Context, message telego.Message) error 
 
 	var sourceURL string
 	if message.ReplyToMessage != nil {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	} else {
-		sourceURL = serv.FindSourceURL(message.Text)
+		sourceURL = serv.FindSourceURLInText(ctx, message.Text)
 	}
 	if sourceURL == "" {
 		utils.ReplyMessage(ctx, message, "请回复一条消息, 或者指定作品链接")
@@ -293,16 +293,16 @@ func RefreshArtwork(ctx *telegohandler.Context, message telego.Message) error {
 
 	var sourceURL string
 	if message.ReplyToMessage != nil {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	} else {
-		sourceURL = serv.FindSourceURL(message.Text)
+		sourceURL = serv.FindSourceURLInText(ctx, message.Text)
 	}
 	if sourceURL == "" {
 		utils.ReplyMessage(ctx, message, "请回复一条消息, 或者指定作品链接")
 		return nil
 	}
 
-	if err := serv.DeleteCachedArtworkByURL(ctx, sourceURL); err != nil {
+	if err := serv.DeleteCachedArtworkByURL(ctx, sourceURL); err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
 		utils.ReplyMessage(ctx, message, "删除作品缓存失败: "+err.Error())
 		return nil
 	}
@@ -343,9 +343,9 @@ func ReCaptionArtwork(ctx *telegohandler.Context, message telego.Message) error 
 	}
 	var sourceURL string
 	if message.ReplyToMessage != nil {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	} else {
-		sourceURL = serv.FindSourceURL(message.Text)
+		sourceURL = serv.FindSourceURLInText(ctx, message.Text)
 	}
 	if sourceURL == "" {
 		utils.ReplyMessage(ctx, message, "请回复一条消息, 或者指定作品链接")
@@ -385,9 +385,9 @@ func AutoTaggingArtwork(ctx *telegohandler.Context, message telego.Message) erro
 	}
 	var sourceURL string
 	if message.ReplyToMessage != nil {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	} else {
-		sourceURL = serv.FindSourceURL(message.Text)
+		sourceURL = serv.FindSourceURLInText(ctx, message.Text)
 	}
 	if sourceURL == "" {
 		helpText := `
@@ -459,9 +459,9 @@ func ReindexArtworks(ctx *telegohandler.Context, message telego.Message) error {
 	}
 	var sourceURL string
 	if message.ReplyToMessage != nil {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	} else {
-		sourceURL = serv.FindSourceURL(message.Text)
+		sourceURL = serv.FindSourceURLInText(ctx, message.Text)
 	}
 	if sourceURL == "" {
 		helpText := `

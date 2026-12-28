@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/krau/ManyACG/internal/infra/kvstor"
@@ -29,7 +30,7 @@ func HandleSendArtworkInfoByTelegramBot(ctx fiber.Ctx) error {
 	if err := ctx.Bind().All(req); err != nil {
 		return err
 	}
-	sourceURL := serv.FindSourceURL(req.SourceURL)
+	sourceURL := serv.FindSourceURLInText(ctx.RequestCtx(), req.SourceURL)
 	if sourceURL == "" {
 		return common.NewError(fiber.StatusBadRequest, "no valid source url found")
 	}
@@ -75,9 +76,18 @@ func HandleAdminSendArtworkInfoByTelegramBot(ctx fiber.Ctx) error {
 	if req.ChatID == 0 {
 		return common.NewError(fiber.StatusBadRequest, "chat_id is required")
 	}
-	sourceURL, err := resolveSourceURL(ctx.RequestCtx(), serv, store, req.SourceURL, req.CacheID)
-	if err != nil {
-		return err
+	var sourceURL string
+	var err error
+	if trimmedURL := strings.TrimSpace(req.SourceURL); trimmedURL != "" {
+		sourceURL = serv.FindSourceURLInText(ctx.RequestCtx(), trimmedURL)
+		if sourceURL == "" {
+			return common.NewError(fiber.StatusBadRequest, "no valid source url found")
+		}
+	} else {
+		sourceURL, err = resolveSourceURL(ctx.RequestCtx(), serv, store, req.SourceURL, req.CacheID)
+		if err != nil {
+			return err
+		}
 	}
 
 	if req.Async {

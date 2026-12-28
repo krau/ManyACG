@@ -3,7 +3,6 @@ package handlers
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math/rand"
 	"strconv"
 	"strings"
@@ -74,7 +73,7 @@ func RandomPicture(ctx *telegohandler.Context, message telego.Message) error {
 	defer file.Close()
 	photo := telegoutil.
 		Photo(message.Chat.ChatID(), file.Value).
-		WithCaption(fmt.Sprintf("<a href=\"%s\">%s</a>", aw.SourceURL, utils.EscapeHTML(aw.Title))).
+		WithCaption(utils.FormatArtworkTitleHTML(aw.SourceURL, aw.Title)).
 		WithParseMode(telego.ModeHTML).
 		WithReplyParameters(&telego.ReplyParameters{
 			MessageID: message.MessageID,
@@ -177,9 +176,10 @@ func SearchSimilarArtworks(ctx *telegohandler.Context, message telego.Message) e
 		return err
 	}
 	// var sourceURL string
-	sourceURL := utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+	sourceURL := utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	if sourceURL == "" {
 		utils.ReplyMessage(ctx, message, "回复的消息中未找到支持的链接")
+		return nil
 	}
 	artwork, err := serv.GetArtworkByURL(ctx, sourceURL)
 	if err != nil {
@@ -265,7 +265,7 @@ func handleSendResultArtworks(ctx context.Context, artworks []*entity.Artwork, m
 		} else {
 			continue
 		}
-		caption := fmt.Sprintf("<a href=\"%s\">%s</a>", artwork.SourceURL, utils.EscapeHTML(artwork.Title))
+		caption := utils.FormatArtworkTitleHTML(artwork.SourceURL, artwork.Title)
 		inputMedias = append(inputMedias, telegoutil.MediaPhoto(file).WithCaption(caption).WithParseMode(telego.ModeHTML))
 	}
 	if len(inputMedias) == 0 {

@@ -28,9 +28,9 @@ func SubmitArtwork(ctx *telegohandler.Context, message telego.Message) error {
 	if err != nil {
 		return err
 	}
-	sourceURL := utils.FindSourceURLInMessage(serv, &message)
+	sourceURL := utils.FindSourceURLInMessage(ctx, serv, &message)
 	if sourceURL == "" {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	}
 	if sourceURL == "" {
 		utils.ReplyMessageWithHTML(ctx, message, submitArtworkHelpText)

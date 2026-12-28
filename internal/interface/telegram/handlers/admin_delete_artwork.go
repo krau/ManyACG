@@ -26,9 +26,9 @@ func DeleteArtwork(ctx *telegohandler.Context, message telego.Message) error {
 	var sourceURL string
 
 	if message.ReplyToMessage != nil {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	} else {
-		sourceURL = serv.FindSourceURL(message.Text)
+		sourceURL = serv.FindSourceURLInText(ctx, message.Text)
 	}
 	helpText := `
 [管理员] <b>使用 /delete 命令回复一条包含作品链接的消息, 或在参数中提供作品链接, 将删除该作品</b>

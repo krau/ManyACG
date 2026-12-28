@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"fmt"
 	"html/template"
 	"mime"
@@ -36,7 +37,7 @@ func ReplyMessage(ctx *telegohandler.Context, message telego.Message, text strin
 	))
 }
 
-func FindSourceURLInMessage(serv *service.Service, message *telego.Message) string {
+func FindSourceURLInMessage(ctx context.Context, serv *service.Service, message *telego.Message) string {
 	if message == nil {
 		return ""
 	}
@@ -44,6 +45,7 @@ func FindSourceURLInMessage(serv *service.Service, message *telego.Message) stri
 	sb.WriteString(message.Text)
 	sb.WriteString(" ")
 	sb.WriteString(message.Caption)
+	sb.WriteString(" ")
 	for _, entity := range message.Entities {
 		if entity.Type == telego.EntityTypeTextLink {
 			sb.WriteString(entity.URL)
@@ -56,7 +58,7 @@ func FindSourceURLInMessage(serv *service.Service, message *telego.Message) stri
 			sb.WriteString(" ")
 		}
 	}
-	return serv.FindSourceURL(sb.String())
+	return serv.FindSourceURLInText(ctx, sb.String())
 }
 
 var tagCharsReplacer = strings.NewReplacer(
@@ -97,6 +99,14 @@ const defaultArtworkTemplate = `
 func isHTTPURL(raw string) bool {
 	lower := strings.ToLower(strings.TrimSpace(raw))
 	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func FormatArtworkTitleHTML(sourceURL, title string) string {
+	escapedTitle := EscapeHTML(title)
+	if isHTTPURL(sourceURL) {
+		return fmt.Sprintf(`<a href="%s">%s</a>`, EscapeHTML(sourceURL), escapedTitle)
+	}
+	return fmt.Sprintf("<b>%s</b>", escapedTitle)
 }
 
 type ArtworkCaptionData struct {

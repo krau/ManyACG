@@ -220,7 +220,7 @@ func SendArtworkInfoWithResult(ctx context.Context,
 	sourceUrl string,
 	chatID telego.ChatID,
 	opts SendArtworkInfoOptions) (*telego.Message, error) {
-	sourceUrl = serv.FindSourceURL(sourceUrl)
+	sourceUrl = serv.FindSourceURLInText(ctx, sourceUrl)
 	if sourceUrl == "" {
 		return nil, oops.New("no valid source url found")
 	}

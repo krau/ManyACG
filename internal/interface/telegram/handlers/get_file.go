@@ -26,40 +26,47 @@ func GetArtworkFiles(ctx *telegohandler.Context, message telego.Message) error {
 		return err
 	}
 	if message.ReplyToMessage != nil {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
-	} else {
-		sourceURL = serv.FindSourceURL(message.Text)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
+	}
+	if sourceURL == "" {
+		sourceURL = serv.FindSourceURLInText(ctx, message.Text)
 	}
 	meta, err := requireMeta(ctx)
 	if err != nil {
 		return err
 	}
 	if sourceURL == "" {
-		getPictureByImage := func() *entity.Picture {
-			if message.ReplyToMessage == nil {
-				return nil
+		if message.ReplyToMessage != nil {
+			if file, imgErr := utils.GetMessageImageFile(ctx, message.ReplyToMessage); imgErr == nil {
+				hits, searchErr := serv.SearchPicturesByImage(ctx, file, 10, 1)
+				if searchErr != nil {
+					utils.ReplyMessage(ctx, message, "搜图失败")
+					return oops.Wrapf(searchErr, "failed to search pictures by image")
+				}
+				if len(hits) == 0 || hits[0].Picture == nil {
+					utils.ReplyMessage(ctx, message, "未在数据库中找到匹配的作品")
+					return nil
+				}
+				pic := hits[0].Picture
+				artwork, awErr := serv.GetArtworkByID(ctx, pic.ArtworkID)
+				if awErr != nil {
+					if errors.Is(awErr, errs.ErrRecordNotFound) {
+						utils.ReplyMessage(ctx, message, "未在数据库中找到匹配的作品")
+						return nil
+					}
+					utils.ReplyMessage(ctx, message, "获取作品信息失败")
+					return oops.Wrapf(awErr, "failed to get artwork by id: %s", pic.ArtworkID)
+				}
+				return getArtworkFiles(ctx, serv, meta, message, artwork)
 			}
-			file, err := utils.GetMessageImageFile(ctx, message.ReplyToMessage)
-			if err != nil {
-				return nil
-			}
-			hits, err := serv.SearchPicturesByImage(ctx, file, 10, 1)
-			if err != nil || len(hits) == 0 {
-				return nil
-			}
-			return hits[0].Picture
 		}
-		picture := getPictureByImage()
-		if picture == nil || picture.Artwork == nil {
-			helpText := fmt.Sprintf(`
+		helpText := fmt.Sprintf(`
 <b>使用 /files 命令回复一条含有图片或支持的链接的消息, 或在参数中提供作品链接, 将发送作品全部原图文件</b>
 
 命令语法: %s
 `, utils.EscapeHTML("/files [作品链接]"))
-			utils.ReplyMessageWithHTML(ctx, message, helpText)
-			return nil
-		}
-		return getArtworkFiles(ctx, serv, meta, message, picture.Artwork)
+		utils.ReplyMessageWithHTML(ctx, message, helpText)
+		return nil
 	}
 
 	artwork, err := serv.GetArtworkByURL(ctx, sourceURL)
@@ -116,6 +123,7 @@ func getArtworkFiles(ctx *telegohandler.Context,
 		items = append(items, fileMediaItem{video: video, index: i, kind: fileMediaVideo})
 	}
 	if len(items) == 0 {
+		utils.ReplyMessage(ctx, message, "该作品没有可发送的文件")
 		return nil
 	}
 
@@ -263,11 +271,17 @@ func getArtworkFiles(ctx *telegohandler.Context,
 		return nil
 	}
 
+	sentBatches := 0
 	for i := 0; i < len(items); i += 10 {
 		end := min(i+10, len(items))
 		if err := sendBatch(i, end); err != nil {
 			errs = append(errs, oops.Wrapf(err, "failed to send files %d-%d", i+1, end))
+		} else {
+			sentBatches++
 		}
+	}
+	if len(errs) > 0 && sentBatches == 0 {
+		utils.ReplyMessage(ctx, message, "发送文件失败")
 	}
 
 	if cachedUpdated && cachedData != nil {

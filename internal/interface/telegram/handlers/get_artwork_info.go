@@ -53,13 +53,28 @@ func GetArtworkInfo(ctx *telegohandler.Context, message telego.Message) error {
 	hasPermission := utils.CheckPermissionInGroup(ctx, serv, message, shared.PermissionGetArtworkInfo)
 	if !hasPermission {
 		// 若没有权限, 只发送作品信息的 media group , 且作品图片数量不超过10张(避免刷屏)
-		cached, err := serv.GetOrFetchCachedArtwork(ctx, sourceURL)
-		if err != nil {
-			return oops.Wrapf(err, "get or fetch cached artwork failed: %s", sourceURL)
-		}
 		if len(message.Photo) > 0 || message.Document != nil || message.Video != nil {
 			// the user has already sent the artwork media
 			return nil
+		}
+		if published, err := serv.GetArtworkByURL(ctx, sourceURL); err == nil && published != nil {
+			if published.MediasCount() > 10 {
+				return nil
+			}
+			results, err := utils.SendArtworkMediaGroup(ctx, ctx.Bot(), serv, meta, message.Chat.ChatID(), published)
+			if err != nil {
+				return oops.Wrapf(err, "send artwork media group failed: %s", published.SourceURL)
+			}
+			if err := utils.UpdateArtworkFileID(ctx, results, serv, meta, published); err != nil {
+				return oops.Wrapf(err, "failed to update artwork after send media group")
+			}
+			return nil
+		} else if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
+			return oops.Wrapf(err, "get artwork by url failed: %s", sourceURL)
+		}
+		cached, err := serv.GetOrFetchCachedArtwork(ctx, sourceURL)
+		if err != nil {
+			return oops.Wrapf(err, "get or fetch cached artwork failed: %s", sourceURL)
 		}
 		if cached.MediasCount() > 10 {
 			// too many pictures
@@ -95,9 +110,9 @@ func GetArtworkInfoCommand(ctx *telegohandler.Context, message telego.Message) e
 	if err != nil {
 		return err
 	}
-	sourceURL := utils.FindSourceURLInMessage(serv, &message)
+	sourceURL := utils.FindSourceURLInMessage(ctx, serv, &message)
 	if sourceURL == "" {
-		sourceURL = utils.FindSourceURLInMessage(serv, message.ReplyToMessage)
+		sourceURL = utils.FindSourceURLInMessage(ctx, serv, message.ReplyToMessage)
 	}
 	if sourceURL == "" {
 		helpText := `
@@ -108,14 +123,28 @@ func GetArtworkInfoCommand(ctx *telegohandler.Context, message telego.Message) e
 		utils.ReplyMessageWithHTML(ctx, message, helpText)
 		return nil
 	}
+	meta, err := requireMeta(ctx)
+	if err != nil {
+		return err
+	}
+	if published, err := serv.GetArtworkByURL(ctx, sourceURL); err == nil && published != nil {
+		results, err := utils.SendArtworkMediaGroup(ctx, ctx.Bot(), serv, meta, message.Chat.ChatID(), published)
+		if err != nil {
+			utils.ReplyMessage(ctx, message, "发送作品图片时出现错误")
+			return oops.Wrapf(err, "send artwork media group failed: %s", published.SourceURL)
+		}
+		if err := utils.UpdateArtworkFileID(ctx, results, serv, meta, published); err != nil {
+			return oops.Wrapf(err, "failed to update artwork after send media group")
+		}
+		return nil
+	} else if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
+		utils.ReplyMessage(ctx, message, "获取作品信息失败")
+		return oops.Wrapf(err, "get artwork by url failed: %s", sourceURL)
+	}
 	artwork, err := serv.GetOrFetchCachedArtwork(ctx, sourceURL)
 	if err != nil {
 		utils.ReplyMessage(ctx, message, "获取作品信息失败")
 		return oops.Wrapf(err, "get or fetch cached artwork failed: %s", sourceURL)
-	}
-	meta, err := requireMeta(ctx)
-	if err != nil {
-		return err
 	}
 	results, err := utils.SendArtworkMediaGroup(ctx, ctx.Bot(), serv, meta, message.Chat.ChatID(), artwork)
 	if err != nil {
