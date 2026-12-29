@@ -1,15 +1,16 @@
 package nhentai
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
 	"regexp"
+	"slices"
 	"strings"
 
-	"github.com/PuerkitoBio/goquery"
 	"github.com/krau/ManyACG/internal/model/dto"
 	"github.com/krau/ManyACG/internal/shared"
 )
@@ -17,11 +18,22 @@ import (
 var (
 	nhentaiSourceURLRegexp  = regexp.MustCompile(`nhentai\.net/g/\d+`)
 	sourceURLPrefix         = "https://nhentai.net/g/"
-	apiURLPrefix            = "https://nhentai.net/api/gallery/"
+	defaultAPIBaseURL       = "https://nhentai.net"
 	ErrorInvalidNhentaiURL  = errors.New("invalid nhentai url")
 	ErrNhentaiResponseError = errors.New("nhentai response error")
 	numberRegexp            = regexp.MustCompile(`\d+`)
-	originalUrlFormat       = "https://i%d.nhentai.net/galleries/%s/%d.%s"
+	imageServers            = []string{
+		"https://i1.nhentai.net",
+		"https://i2.nhentai.net",
+		"https://i3.nhentai.net",
+		"https://i4.nhentai.net",
+	}
+	thumbServers = []string{
+		"https://t1.nhentai.net",
+		"https://t2.nhentai.net",
+		"https://t3.nhentai.net",
+		"https://t4.nhentai.net",
+	}
 )
 
 func GetGalleryID(url string) string {
@@ -38,56 +50,33 @@ type nhentaiApiResp struct {
 		Japanese string `json:"japanese"`
 		Pretty   string `json:"pretty"`
 	} `json:"title"`
-	MediaID string `json:"media_id"`
-	Images  struct {
-		Pages []struct {
-			T string `json:"t"`
-			W int    `json:"w"`
-			H int    `json:"h"`
-		} `json:"pages"`
-	} `json:"images"`
-	Tags []struct {
-		Type string `json:"type"`
-		Name string `json:"name"`
-	} `json:"tags"`
+	MediaID string           `json:"media_id"`
+	Pages   []nhentaiApiPage `json:"pages"`
+	Tags    []nhentaiApiTag  `json:"tags"`
 }
 
-var nhentaiExtsMap = map[string]string{
-	"j": "jpg",
-	"p": "png",
-	"g": "gif",
-	"w": "webp",
+type nhentaiApiPage struct {
+	Path      string `json:"path"`
+	Thumbnail string `json:"thumbnail"`
+	Number    int    `json:"number"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+}
+
+type nhentaiApiTag struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
 }
 
 func (n *Nhentai) crawlGallery(ctx context.Context, galleryID string) (*dto.FetchedArtwork, error) {
 	url := sourceURLPrefix + galleryID
-	docResp, err := n.reqClient.R().SetContext(ctx).Get(url)
-	if err != nil {
-		return nil, err
+	baseURL := n.apiBaseURL
+	if baseURL == "" {
+		baseURL = defaultAPIBaseURL
 	}
-	if docResp.IsErrorState() {
-		return nil, fmt.Errorf("%w: %s", ErrNhentaiResponseError, docResp.Status)
-	}
+	apiURL := strings.TrimRight(baseURL, "/") + "/api/v2/galleries/" + galleryID
 
-	doc, err := goquery.NewDocumentFromReader(docResp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse html: %w", err)
-	}
-
-	pictures := make([]*dto.FetchedPicture, 0)
-
-	pictureThumbUrls := make([]string, 0)
-	doc.Find("#thumbnail-container > div > div > a > img").Each(func(i int, s *goquery.Selection) {
-		thumbUrl, _ := s.Attr("data-src")
-		if thumbUrl != "" {
-			pictureThumbUrls = append(pictureThumbUrls, thumbUrl)
-		}
-	})
-	if len(pictureThumbUrls) == 0 {
-		return nil, fmt.Errorf("%w: %s", ErrNhentaiResponseError, "failed to parse gallery pictures")
-	}
-
-	apiResp, err := n.reqClient.R().SetContext(ctx).Get(apiURLPrefix + galleryID)
+	apiResp, err := n.reqClient.R().SetContext(ctx).Get(apiURL)
 	if err != nil {
 		return nil, err
 	}
@@ -100,11 +89,20 @@ func (n *Nhentai) crawlGallery(ctx context.Context, galleryID string) (*dto.Fetc
 		return nil, fmt.Errorf("failed to parse api response: %w", err)
 	}
 
-	title := apiData.Title.Pretty
-	description := apiData.Title.English + " " + apiData.Title.Japanese
+	if len(apiData.Pages) == 0 {
+		return nil, fmt.Errorf("%w: %s", ErrNhentaiResponseError, "failed to parse gallery pictures")
+	}
+
+	slices.SortStableFunc(apiData.Pages, func(a, b nhentaiApiPage) int {
+		return cmp.Compare(a.Number, b.Number)
+	})
+
+	title := strings.TrimSpace(apiData.Title.Pretty)
+	description := strings.TrimSpace(strings.TrimSpace(apiData.Title.English) + " " + strings.TrimSpace(apiData.Title.Japanese))
 	if title == "" {
 		title = description
 	}
+
 	tags := make([]string, 0)
 	var artistName, artistUid string
 	for _, tag := range apiData.Tags {
@@ -121,22 +119,23 @@ func (n *Nhentai) crawlGallery(ctx context.Context, galleryID string) (*dto.Fetc
 		artistName = "Nhentai"
 		artistUid = "1"
 	}
-	originalUrls := make([]string, 0)
-	for i, page := range apiData.Images.Pages {
-		ext, ok := nhentaiExtsMap[page.T]
-		if !ok {
-			return nil, fmt.Errorf("%w: %s %s", ErrNhentaiResponseError, "unknown image type", page.T)
+
+	pictures := make([]*dto.FetchedPicture, 0, len(apiData.Pages))
+	for i, page := range apiData.Pages {
+		originalURL := buildMediaURL(imageServers, page.Path)
+		if originalURL == "" {
+			return nil, fmt.Errorf("%w: %s", ErrNhentaiResponseError, "empty gallery picture path")
 		}
-		originalUrls = append(originalUrls, fmt.Sprintf(originalUrlFormat, rand.Intn(4)+1, apiData.MediaID, i+1, ext))
-	}
-	if len(originalUrls) != len(pictureThumbUrls) {
-		return nil, fmt.Errorf("%w: %s", ErrNhentaiResponseError, "thumbnail count not equal to original count")
-	}
-	for i, thumbUrl := range pictureThumbUrls {
+		thumbURL := buildMediaURL(thumbServers, page.Thumbnail)
+		if thumbURL == "" {
+			thumbURL = originalURL
+		}
 		pictures = append(pictures, &dto.FetchedPicture{
 			Index:     uint(i),
-			Thumbnail: thumbUrl,
-			Original:  originalUrls[i],
+			Thumbnail: thumbURL,
+			Original:  originalURL,
+			Width:     uint(max(page.Width, 0)),
+			Height:    uint(max(page.Height, 0)),
 		})
 	}
 
@@ -157,6 +156,21 @@ func (n *Nhentai) crawlGallery(ctx context.Context, galleryID string) (*dto.Fetc
 	}, nil
 }
 
+func buildMediaURL(servers []string, rawPath string) string {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" {
+		return ""
+	}
+	if strings.HasPrefix(rawPath, "http://") || strings.HasPrefix(rawPath, "https://") {
+		return rawPath
+	}
+	if strings.HasPrefix(rawPath, "//") {
+		return "https:" + rawPath
+	}
+	server := servers[rand.Intn(len(servers))]
+	return strings.TrimRight(server, "/") + "/" + strings.TrimLeft(rawPath, "/")
+}
+
 // normalizeArtistUID keeps free-form artist tags usable as cross-node identifiers.
 func normalizeArtistUID(name string) string {
 	uid := strings.Map(func(r rune) rune {
@@ -170,29 +184,3 @@ func normalizeArtistUID(name string) string {
 	}
 	return uid
 }
-
-// func getOriginalUrl(thumbUrl string) (string, error) {
-// 	if thumbUrl == "" {
-// 		return "", errors.New("empty thumb url")
-// 	}
-// 	if strings.HasSuffix(thumbUrl, "t.webp") {
-// 		parts := strings.Split(thumbUrl, ".")
-// 		if len(parts) != 4 {
-// 			return "", fmt.Errorf("invalid thumb url: %s", thumbUrl)
-// 		}
-// 		parts[0] = fmt.Sprintf("https://i%d", rand.Intn(4)+1)
-// 		parts[len(parts)-2] = parts[len(parts)-2][:len(parts[len(parts)-2])-1]
-// 		return strings.Join(parts, "."), nil
-// 	}
-// 	parts := strings.Split(thumbUrl, "/")
-// 	if len(parts) != 6 {
-// 		return "", fmt.Errorf("invalid thumb url: %s", thumbUrl)
-// 	}
-// 	ext := parts[len(parts)-1]
-// 	picIndex := numberRegexp.FindString(ext)
-// 	if picIndex == "" {
-// 		return "", fmt.Errorf("invalid thumb url: %s", thumbUrl)
-// 	}
-// 	galleryID := parts[len(parts)-2]
-// 	return fmt.Sprintf("https://i%d.nhentai.net/galleries/%s/%s.webp", rand.Intn(4)+1, galleryID, picIndex), nil
-// }

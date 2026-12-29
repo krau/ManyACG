@@ -16,8 +16,9 @@ type Namer struct{}
 
 type Nhentai struct {
 	Namer
-	reqClient *req.Client
-	cfg       config.SourceNhentaiConfig
+	reqClient  *req.Client
+	apiBaseURL string
+	cfg        config.SourceNhentaiConfig
 }
 
 func Init() {
